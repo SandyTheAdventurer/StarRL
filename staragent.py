@@ -63,7 +63,7 @@ class ParameterHead(nn.Module):
     def sample(self, x):
         """Sample params and return (params, log_prob)."""
         mean, std = self(x)
-        dist = torch.distributions.Normal(mean, std)
+        dist = torch.distributions.Normal(mean, std, validate_args=False)
         raw  = dist.rsample()                      # reparameterised
         params = torch.sigmoid(raw)                # clamp to (0,1)
         # log_prob with change-of-variables for sigmoid squashing
@@ -413,6 +413,9 @@ class StarAgent(Scaffold):
         if not self.use_critic:
             self.critic.eval()
 
+    def _amp_autocast(self):
+        return autocast(device_type="cuda" if self.use_amp else "cpu", enabled=self.use_amp)
+
     def _fuse_features(self, image_features, resource_features, entity_features):
         fused = self.fusion_attn(image_features, resource_features, entity_features)
         return self.fusion_norm(fused)
@@ -557,14 +560,16 @@ class StarAgent(Scaffold):
         image = torch.nan_to_num(image)
         resources = torch.nan_to_num(resources)
         entities = torch.nan_to_num(entities)
+        # Mask bookkeeping stays on the CPU (where the mask is built) to avoid a
+        # GPU sync per action type; only the final masks are moved to the device.
         if action_mask is None:
-            action_mask = torch.ones(self.total_actions, dtype=torch.bool, device=self.device)
+            action_mask = torch.ones(self.total_actions, dtype=torch.bool)
         else:
-            action_mask = torch.as_tensor(action_mask, dtype=torch.bool, device=self.device)
-        if not action_mask.any().item():
+            action_mask = torch.as_tensor(action_mask, dtype=torch.bool).cpu()
+        if not action_mask.any():
             action_mask = torch.zeros_like(action_mask)
             action_mask[0] = True
-        if not torch.isfinite(self.lstm_state[0]).all() or not torch.isfinite(self.lstm_state[1]).all():
+        if not bool(torch.isfinite(self.lstm_state[0]).all() & torch.isfinite(self.lstm_state[1]).all()):
             self._reset_lstm_state()
 
         with torch.no_grad():
@@ -600,17 +605,13 @@ class StarAgent(Scaffold):
                 type_actions = ACTIONS_BY_TYPE[type_id]
                 per_type_masks.append(action_mask[type_actions])
 
-            type_valid = torch.tensor(
-                [mask.any().item() for mask in per_type_masks],
-                device=self.device,
-                dtype=torch.bool,
-            )
-            if not type_valid.any().item():
+            type_valid = torch.stack([mask.any() for mask in per_type_masks])
+            if not type_valid.any():
                 type_valid = torch.zeros_like(type_valid)
                 type_valid[0] = True
-            type_logits = type_logits.masked_fill(~type_valid, type_logits_min)
+            type_logits = type_logits.masked_fill(~type_valid.to(self.device), type_logits_min)
 
-            type_dist = torch.distributions.Categorical(logits=type_logits)
+            type_dist = torch.distributions.Categorical(logits=type_logits, validate_args=False)
             type_sample = type_dist.sample()
             type_log_prob = type_dist.log_prob(type_sample)
 
@@ -624,11 +625,11 @@ class StarAgent(Scaffold):
                 neginf=action_logits_min,
             )
             action_mask_local = per_type_masks[chosen_type]
-            if not action_mask_local.any().item():
+            if not action_mask_local.any():
                 action_mask_local = torch.zeros_like(action_mask_local)
                 action_mask_local[0] = True
-            action_logits = action_logits.masked_fill(~action_mask_local, action_logits_min)
-            action_dist = torch.distributions.Categorical(logits=action_logits)
+            action_logits = action_logits.masked_fill(~action_mask_local.to(self.device), action_logits_min)
+            action_dist = torch.distributions.Categorical(logits=action_logits, validate_args=False)
             action_local = action_dist.sample()
             action_log_prob = action_dist.log_prob(action_local)
 
@@ -812,17 +813,21 @@ class StarAgent(Scaffold):
                 if precompute_features:
                     combined = all_combined[sl]
                 else:
-                    img_feats = self.image_extractor(
-                        _maybe_to_device(images_buf[sl], dtype=torch.float32)
-                    )
-                    res_feats = self.resource_extractor(
-                        _maybe_to_device(resources_buf[sl], dtype=torch.float32)
-                    )
-                    ent_feats = self.entity_extractor(
-                        _maybe_to_device(entities_buf[sl], dtype=torch.float32),
-                        _maybe_to_device(masks_buf[sl], dtype=torch.float32),
-                    )
-                    combined = self._fuse_features(img_feats, res_feats, ent_feats)
+                    # Mixed precision here halves the conv activations kept for backward:
+                    # the full-resolution image extractor dominates PPO memory.
+                    with self._amp_autocast():
+                        img_feats = self.image_extractor(
+                            _maybe_to_device(images_buf[sl], dtype=torch.float32)
+                        )
+                        res_feats = self.resource_extractor(
+                            _maybe_to_device(resources_buf[sl], dtype=torch.float32)
+                        )
+                        ent_feats = self.entity_extractor(
+                            _maybe_to_device(entities_buf[sl], dtype=torch.float32),
+                            _maybe_to_device(masks_buf[sl], dtype=torch.float32),
+                        )
+                        combined = self._fuse_features(img_feats, res_feats, ent_feats)
+                    combined = combined.float()
                 combined = combined.unsqueeze(0)
 
                 lstm_out, _ = self.lstm(combined, (h0, c0))
@@ -865,7 +870,7 @@ class StarAgent(Scaffold):
                         neginf=type_logits_min,
                     )
                     type_logits = type_logits.masked_fill(~type_valid, type_logits_min)
-                    type_dist = torch.distributions.Categorical(logits=type_logits)
+                    type_dist = torch.distributions.Categorical(logits=type_logits, validate_args=False)
                     type_log_probs = type_dist.log_prob(mb_type)
                     type_entropy = type_dist.entropy()
 
@@ -888,7 +893,7 @@ class StarAgent(Scaffold):
                             mask_local = mask_local.clone()
                             mask_local[no_action_valid, 0] = True
                         action_logits = action_logits.masked_fill(~mask_local, action_logits_min)
-                        action_dist = torch.distributions.Categorical(logits=action_logits)
+                        action_dist = torch.distributions.Categorical(logits=action_logits, validate_args=False)
                         action_log_prob[idx] = action_dist.log_prob(mb_local[idx])
                         action_entropy[idx] = action_dist.entropy()
 
@@ -944,7 +949,7 @@ class StarAgent(Scaffold):
                     if has_params and old_action_params is not None:
                         mb_old_params   = old_action_params[sl]      # (T, n_params)
                         mb_old_param_lp = old_param_log_probs[sl]    # (T,)
-                        param_dist     = torch.distributions.Normal(param_mean, param_std)
+                        param_dist     = torch.distributions.Normal(param_mean, param_std, validate_args=False)
                         # Use raw logit of the stored sigmoid output as the sample
                         mb_params_raw  = torch.log(mb_old_params.clamp(1e-6, 1 - 1e-6) /
                                                    (1 - mb_old_params.clamp(1e-6, 1 - 1e-6)))

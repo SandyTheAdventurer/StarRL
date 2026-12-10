@@ -4,6 +4,8 @@ from sc2.ids.ability_id import AbilityId
 from sc2.ids.upgrade_id import UpgradeId
 from sc2.position import Point2
 from sc2.unit import Unit
+from sc2.units import Units
+from collections.abc import Iterable
 import sc2
 import random
 import numpy as np
@@ -248,7 +250,48 @@ ACTION_PARAM_RANGES = {
 }
 
 
+class TypeIndexedUnits(Units):
+    """Units whose type filters (`units(X)`, `units.of_type(...)`) use a per-step index.
+
+    python-sc2's `of_type` scans every unit on each call; the scaffold makes dozens of
+    such calls per step. The index is built lazily on the first type query and keeps
+    the original unit order. Rebuilt if the list length changes.
+    """
+
+    def __init__(self, units, bot_object):
+        super().__init__(units, bot_object)
+        self._type_index: dict[UnitTypeId, list[tuple[int, Unit]]] | None = None
+        self._indexed_len = -1
+
+    def _index(self) -> dict[UnitTypeId, list[tuple[int, Unit]]]:
+        if self._type_index is None or self._indexed_len != len(self):
+            index: dict[UnitTypeId, list[tuple[int, Unit]]] = {}
+            for pos, unit in enumerate(self):
+                index.setdefault(unit.type_id, []).append((pos, unit))
+            self._type_index = index
+            self._indexed_len = len(self)
+        return self._type_index
+
+    def of_type(self, other: UnitTypeId | Iterable[UnitTypeId]) -> Units:
+        index = self._index()
+        if isinstance(other, UnitTypeId):
+            return Units([u for _, u in index.get(other, ())], self._bot_object)
+        groups = [index[t] for t in set(other) if t in index]
+        if len(groups) == 1:
+            return Units([u for _, u in groups[0]], self._bot_object)
+        merged = sorted((pair for group in groups for pair in group), key=lambda pair: pair[0])
+        return Units([u for _, u in merged], self._bot_object)
+
+    def __call__(self, unit_types: UnitTypeId | Iterable[UnitTypeId]) -> Units:
+        return self.of_type(unit_types)
+
+
 class Scaffold(BotAI):
+    def _prepare_units(self) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]
+        super()._prepare_units()
+        self.units = TypeIndexedUnits(self.units, self)
+        self.structures = TypeIndexedUnits(self.structures, self)
+
     def __init__(
         self,
         max_units_tracked: int = 200,
@@ -343,17 +386,15 @@ class Scaffold(BotAI):
         target_h = self.observation_space[0][1]
         target_w = self.observation_space[0][2]
 
-        height     = self.game_info.terrain_height.data_numpy.astype(np.float32)
         visibility = self.state.visibility.data_numpy.astype(np.float32)
         creep      = self.state.creep.data_numpy.astype(np.float32)
         pathing    = self.game_info.pathing_grid.data_numpy.astype(np.float32)
 
-        height     = height / 255.0
         visibility = visibility / 2.0
 
         spatial_layers = np.stack(
             [
-                self._resize_map(height,     target_h, target_w),
+                self._static_height_layer(target_h, target_w),
                 self._resize_map(visibility, target_h, target_w),
                 self._resize_map(creep,      target_h, target_w),
                 self._resize_map(pathing,    target_h, target_w),
@@ -366,11 +407,11 @@ class Scaffold(BotAI):
         supply_used        = self.supply_used / 200.0
         supply_cap         = self.supply_cap / 200.0
         game_time          = min(self.time / 1800.0, 1.0)
-        worker_count       = self.units(UnitTypeId.DRONE).amount / 50.0
-        army_count         = max(
-            self.units.not_flying.amount - self.units(UnitTypeId.DRONE).amount, 0
-        ) / 100.0
-        drone_supply       = (self.units(UnitTypeId.DRONE).amount * 1) / 200.0
+        drone_count        = self.units(UnitTypeId.DRONE).amount
+        ground_count       = sum(1 for u in self.units if not u.is_flying)
+        worker_count       = drone_count / 50.0
+        army_count         = max(ground_count - drone_count, 0) / 100.0
+        drone_supply       = (drone_count * 1) / 200.0
 
         income_rate = 0.0
         collected_minerals = float(getattr(self.state.score, "collected_minerals", 0.0))
@@ -400,16 +441,20 @@ class Scaffold(BotAI):
             dtype=np.float32,
         )
 
-        units = []
-        for i in self.units:
-            if len(units) >= self.max_units_tracked:
-                break
-            units.append(self.encode_unit(i))
-        for i in self.enemy_units:
-            if len(units) >= self.max_units_tracked:
-                break
-            units.append(self.encode_unit(i))
-        return spatial_layers, resources, np.array(units)
+        n_own = min(len(self.units), self.max_units_tracked)
+        n_enemy = min(len(self.enemy_units), self.max_units_tracked - n_own)
+        tracked = list(self.units[:n_own]) + list(self.enemy_units[:n_enemy])
+        return spatial_layers, resources, self.encode_units(tracked)
+
+    def _static_height_layer(self, target_h: int, target_w: int) -> np.ndarray:
+        """Terrain height never changes within a game, so resize it once per game."""
+        terrain = self.game_info.terrain_height
+        cached = getattr(self, "_height_layer_cache", None)
+        if cached is None or cached[0] is not terrain or cached[1] != (target_h, target_w):
+            height = terrain.data_numpy.astype(np.float32) / 255.0
+            cached = (terrain, (target_h, target_w), self._resize_map(height, target_h, target_w))
+            self._height_layer_cache = cached
+        return cached[2]
 
     @staticmethod
     def _resize_map(layer: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
@@ -427,20 +472,31 @@ class Scaffold(BotAI):
         resized = F.interpolate(tensor, size=(target_h, target_w), mode="nearest")
         return resized.squeeze(0).cpu().numpy().astype(np.float32)
 
+    def encode_units(self, units: list[Unit]) -> np.ndarray:
+        """Encode many units at once: same features as encode_unit, one array allocation."""
+        map_w, map_h = self.game_info.map_size
+        n_types = len(UnitTypeId)
+        rows = []
+        for unit in units:
+            health_max, shield_max, energy_max = unit.health_max, unit.shield_max, unit.energy_max
+            pos = unit.position
+            rows.append((
+                unit.type_id.value / n_types,
+                unit.health / health_max if health_max > 0 else 0.0,
+                unit.shield / shield_max if shield_max > 0 else 0.0,
+                unit.energy / energy_max if energy_max > 0 else 0.0,
+                pos.x / map_w,
+                pos.y / map_h,
+                float(unit.is_flying),
+                float(unit.is_mine),
+                float(unit.is_structure),
+                float(unit.is_burrowed),
+                unit.weapon_cooldown,
+            ))
+        return np.array(rows)
+
     def encode_unit(self, unit: Unit) -> np.ndarray:
-        return np.array([
-            unit.type_id.value / len(UnitTypeId),
-            unit.health / unit.health_max if unit.health_max > 0 else 0.0,
-            unit.shield / unit.shield_max if unit.shield_max > 0 else 0.0,
-            unit.energy / unit.energy_max if unit.energy_max > 0 else 0.0,
-            unit.position.x / self.game_info.map_size[0],
-            unit.position.y / self.game_info.map_size[1],
-            float(unit.is_flying),
-            float(unit.is_mine),
-            float(unit.is_structure),
-            float(unit.is_burrowed),
-            unit.weapon_cooldown,
-        ])
+        return self.encode_units([unit])[0]
 
     # =========================================================================
     # ACTION DISPATCH
@@ -710,19 +766,19 @@ class Scaffold(BotAI):
 
         # ── 13: build_spine_crawler ──────────────────────────────────────────
         if (
-            self.already_pending(UnitTypeId.SPINECRAWLER)
-            or not has_hatchery or not has_workers
-            or not self.can_afford(UnitTypeId.SPINECRAWLER)
+            not has_hatchery or not has_workers
             or not has_pool_ready
+            or not self.can_afford(UnitTypeId.SPINECRAWLER)
+            or self.already_pending(UnitTypeId.SPINECRAWLER)
         ):
             mask[13] = False
 
         # ── 14: build_spore_crawler ──────────────────────────────────────────
         if (
-            self.already_pending(UnitTypeId.SPORECRAWLER)
-            or not has_hatchery or not has_workers
-            or not self.can_afford(UnitTypeId.SPORECRAWLER)
+            not has_hatchery or not has_workers
             or not has_pool_ready
+            or not self.can_afford(UnitTypeId.SPORECRAWLER)
+            or self.already_pending(UnitTypeId.SPORECRAWLER)
         ):
             mask[14] = False
 
