@@ -3,6 +3,8 @@ import logging
 import random
 import signal
 import os
+import base64
+import pickle
 os.environ["MLFLOW_ENABLE_SYSTEM_METRICS_LOGGING"] = "true"
 from pathlib import Path
 from collections import deque
@@ -77,10 +79,11 @@ ROUNDS = 1000
 CHKPT_DIR = Path("checkpoints")
 MAPS_DIR = Path("StarCraftII/maps")
 ELO_RATINGS_PATH = Path("elo_ratings.json")
+TRAINING_STATE_PATH = Path("training_state.json")
 EXPERIMENT_NAME = "starcraft-selfplay"
 RECENT_WINRATE_WINDOWS = [10, 20]
-RECENT_SELFPLAY_WINDOWS = [10, 20]
-SELFPLAY_SAVE_WINDOW = 10
+RECENT_SELFPLAY_WINDOWS = [5, 10]
+SELFPLAY_SAVE_WINDOW = 5
 
 os.makedirs("charts", exist_ok=True)
 
@@ -177,15 +180,6 @@ def _checkpoint_version(path: Path):
     return int(version_str)
 
 
-def _checkpoint_prefix(path: Path) -> str:
-    """Extract the phase prefix from checkpoint name, e.g. 'p1' from 'hannibal_p1_v12.pt'"""
-    stem = path.stem
-    for part in stem.split("_"):
-        if part.startswith("p") and len(part) > 1 and part[1:].isdigit():
-            return part
-    return ""
-
-
 def _find_checkpoints():
     checkpoints = []
     for path in CHKPT_DIR.glob("hannibal_p*.pt"):
@@ -210,6 +204,66 @@ def _load_elo_ratings():
         return {}
     return data
 
+
+def _serialize_rng_state(rng):
+    raw = pickle.dumps(rng.getstate(), protocol=pickle.HIGHEST_PROTOCOL)
+    return base64.b64encode(raw).decode("ascii")
+
+
+def _deserialize_rng_state(state_text):
+    raw = base64.b64decode(state_text.encode("ascii"))
+    return pickle.loads(raw)
+
+
+def _dump_recent_windows(recent_map):
+    return {str(window): list(values) for window, values in recent_map.items()}
+
+
+def _load_recent_windows(raw_map, windows):
+    recent = _init_recent_windows(windows)
+    if not raw_map:
+        return recent
+    for window in recent:
+        values = raw_map.get(str(window), [])
+        recent[window].extend(values)
+    return recent
+
+
+def _save_training_state(
+    *,
+    round_num,
+    meat_level,
+    v,
+    versions,
+    stats,
+    elo_ratings,
+    recent_results,
+    recent_selfplay_results,
+    rng,
+    checkpoint_path,
+):
+    state = {
+        "round_num": round_num,
+        "meat_level": meat_level,
+        "version": v,
+        "versions": list(versions),
+        "stats": dict(stats),
+        "elo_ratings": dict(elo_ratings),
+        "recent_results": _dump_recent_windows(recent_results),
+        "recent_selfplay_results": _dump_recent_windows(recent_selfplay_results),
+        "rng_state": _serialize_rng_state(rng),
+        "checkpoint_path": str(checkpoint_path) if checkpoint_path else None,
+    }
+    with TRAINING_STATE_PATH.open("w") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+
+
+def _load_training_state():
+    if not TRAINING_STATE_PATH.exists():
+        return None
+    with TRAINING_STATE_PATH.open("r") as f:
+        return json.load(f)
+
 def main():
     global should_stop
 
@@ -224,20 +278,33 @@ def main():
         raise AssertionError(f"No SC2Map files found in {MAPS_DIR}")
     signal.signal(signal.SIGINT, signal_handler)
 
-    meat_level = 0
-    v = 1
-    versions = []
-    elo_ratings = _load_elo_ratings()
-    recent_results = _init_recent_windows(RECENT_WINRATE_WINDOWS)
-    recent_selfplay_results = _init_recent_windows(RECENT_SELFPLAY_WINDOWS)
-    stats = {
-        "wins": 0,
-        "ties": 0,
-        "losses": 0,
-    }
+    state = _load_training_state()
+    meat_level = state["meat_level"] if state else 0
+    v = state["version"] if state else 1
+    versions = state["versions"] if state else []
+    elo_ratings = state.get("elo_ratings") if state else _load_elo_ratings()
+    if elo_ratings is None:
+        elo_ratings = _load_elo_ratings()
+    recent_results = _load_recent_windows(
+        state.get("recent_results") if state else None,
+        RECENT_WINRATE_WINDOWS,
+    )
+    recent_selfplay_results = _load_recent_windows(
+        state.get("recent_selfplay_results") if state else None,
+        RECENT_SELFPLAY_WINDOWS,
+    )
+    stats = state.get("stats") if state else None
+    if not stats:
+        stats = {
+            "wins": 0,
+            "ties": 0,
+            "losses": 0,
+        }
 
     map_rng = random.Random()
-    round_num = 0
+    if state and state.get("rng_state"):
+        map_rng.setstate(_deserialize_rng_state(state["rng_state"]))
+    round_num = state["round_num"] if state else 0
 
     mlflow.set_experiment(EXPERIMENT_NAME)
     if mlflow.active_run() is not None:
@@ -252,23 +319,48 @@ def main():
         use_critic=True,
         normalize_returns=True,
         compile_model=True,
-        phase=1,
     )
     hannibal = Bot(Race.Zerg, hannibal_agent, name="Hannibal")
     checkpoint_paths = _find_checkpoints()
-    if checkpoint_paths:
+    current_checkpoint = None
+    if state and state.get("checkpoint_path"):
+        current_checkpoint = Path(state["checkpoint_path"])
+        if current_checkpoint.exists():
+            latest_version = _checkpoint_version(current_checkpoint)
+            if latest_version is not None:
+                v = latest_version
+            hannibal_agent.load_checkpoint(
+                current_checkpoint,
+                load_optimizer=True,
+                load_scheduler=True,
+            )
+            logger.info(f"Resuming from {current_checkpoint.name}")
+        else:
+            current_checkpoint = None
+
+    if current_checkpoint is None and checkpoint_paths:
         latest_checkpoint = checkpoint_paths[-1]
         latest_version = _checkpoint_version(latest_checkpoint)
         if latest_version is not None:
             v = latest_version
-        hannibal_agent.load_checkpoint(latest_checkpoint, load_optimizer=True, load_scheduler=True)
+        hannibal_agent.load_checkpoint(
+            latest_checkpoint,
+            load_optimizer=True,
+            load_scheduler=True,
+        )
         versions = [path.name for path in checkpoint_paths]
         versions.sort(key=lambda key: elo_ratings.get(key, ELO_INITIAL), reverse=True)
+        current_checkpoint = latest_checkpoint
         logger.info(f"Resuming from {latest_checkpoint.name}")
-    else:
+    elif current_checkpoint is None:
         initial_checkpoint = CHKPT_DIR / f"hannibal_v{v}.pt"
         hannibal_agent.save_checkpoint(initial_checkpoint)
         versions.append(initial_checkpoint.name)
+        current_checkpoint = initial_checkpoint
+
+    if not versions and checkpoint_paths:
+        versions = [path.name for path in checkpoint_paths]
+        versions.sort(key=lambda key: elo_ratings.get(key, ELO_INITIAL), reverse=True)
     elo_ratings.setdefault(hannibal.name, ELO_INITIAL)
     for name in versions:
         elo_ratings.setdefault(name, ELO_INITIAL)
@@ -278,32 +370,18 @@ def main():
         name="Scipio",
         log_mlflow=False,
         compile_model=True,
-        phase=1,
     )
     scipio = Bot(Race.Zerg, scipio_agent, name="Scipio")
 
-    for round_num in range(1, ROUNDS + 1):
+    start_round = round_num + 1
+    for round_num in range(start_round, ROUNDS + 1):
         if should_stop:
             logger.info("Stopping after current round completes.")
             break
 
-        # Set the current round number and phase for action masking
+        # Set the current round number for tracking/logging
         hannibal_agent.set_round_number(round_num)
-        current_phase = hannibal_agent._phase
-
-        # Phase-based opponent weights
-        if current_phase == 1:
-            weights = [0.05, 0.45, 0.50]  # scipio, scripted, meatwall
-        elif current_phase == 2:
-            weights = [0.30, 0.35, 0.35]
-        else:  # phase 3+
-            weights = [0.60, 0.20, 0.20]
-
-        # Filter versions by phase for scipio opponent pool
-        phase_prefix = f"_p{current_phase}"
-        phase_versions = [v for v in versions if phase_prefix in v]
-        if not phase_versions:
-            phase_versions = versions[:3]  # fallback to top 3
+        weights = [0.60, 0.20, 0.20]  # scipio, scripted, meatwall
 
         opponent_type = random.choices(
             ["scipio", "scripted", "meatwall"],
@@ -313,23 +391,7 @@ def main():
         map = map_rng.choice(maps)
 
         if opponent_type == "scipio":
-            scipio_v = random.choice(phase_versions)
-            # Set scipio_agent phase to match checkpoint to avoid head size mismatch
-            # Default to current_phase if not found in filename
-            scipio_checkpoint_phase = current_phase
-            for part in scipio_v.split("_"):
-                if part.startswith("p") and len(part) > 1 and part[1:].isdigit():
-                    scipio_checkpoint_phase = int(part[1:])
-                    break
-            
-            # Set phase and resize action head BEFORE loading checkpoint
-            scipio_agent._phase = scipio_checkpoint_phase
-            if scipio_checkpoint_phase == 1:
-                scipio_agent.total_actions = 8
-            elif scipio_checkpoint_phase == 2:
-                scipio_agent.total_actions = 15
-            # Phase 3 uses full 41 actions by default
-            
+            scipio_v = random.choice(versions[:3] if versions else [current_checkpoint.name])
             scipio_agent.load_checkpoint(
                 CHKPT_DIR / scipio_v,
                 load_optimizer=False,
@@ -342,7 +404,11 @@ def main():
                 f"Round {round_num}/{ROUNDS} hannibal vs {scipio_v} "
                 f"(ELO: {hannibal_elo:.0f} vs {scipio_elo:.0f})"
             )
-            results = run_game(sc2.maps.get(map), [hannibal, scipio], realtime=False, game_time_limit=TIMEOUT)
+            try:
+                results = run_game(sc2.maps.get(map), [hannibal, scipio], realtime=False, game_time_limit=TIMEOUT)
+            except Exception:
+                logger.exception("run_game failed")
+                results = [Result.Tie]
             result = results[0] if isinstance(results, list) else results
 
             result = 1 if result == Result.Victory else (0.5 if result == Result.Tie else 0)
@@ -374,7 +440,11 @@ def main():
                 f"Round {round_num}/{ROUNDS} hannibal vs {opponent_name} "
                 f"(ELO: {hannibal_elo:.0f} vs {scripted_elo:.0f})"
             )
-            results = run_game(sc2.maps.get(map), [hannibal, opponent], realtime=False, game_time_limit=TIMEOUT)
+            try:
+                results = run_game(sc2.maps.get(map), [hannibal, opponent], realtime=False, game_time_limit=TIMEOUT)
+            except Exception:
+                logger.exception("run_game failed")
+                results = [Result.Defeat]
             result = results[0] if isinstance(results, list) else results
 
             result = 1 if result == Result.Victory else (0.5 if result == Result.Tie else 0)
@@ -403,7 +473,11 @@ def main():
                 f"Round {round_num}/{ROUNDS} hannibal vs {opponent_name} "
                 f"(ELO: {hannibal_elo:.0f} vs {meatwall_elo:.0f})"
             )
-            results = run_game(sc2.maps.get(map), [hannibal, opponent], realtime=False, game_time_limit=TIMEOUT)
+            try:
+                results = run_game(sc2.maps.get(map), [hannibal, opponent], realtime=False, game_time_limit=TIMEOUT)
+            except Exception:
+                logger.exception("run_game failed")
+                results = [Result.Defeat]
             result = results[0] if isinstance(results, list) else results
 
             result = 1 if result == Result.Victory else (0.5 if result == Result.Tie else 0)
@@ -492,34 +566,13 @@ def main():
             mlflow.log_metric(f"cumulative/{key}", value, step=round_num)
             
         selfplay_recent = recent_selfplay_results.get(SELFPLAY_SAVE_WINDOW)
-        if round_num % SAVE_EPISODES == 0 and selfplay_recent and len(selfplay_recent) > 0:
+        recent_selfplay_winrate = None
+        if selfplay_recent and len(selfplay_recent) >= SELFPLAY_SAVE_WINDOW:
             recent_selfplay_winrate = _win_rate_from_results(selfplay_recent)
 
-            # Phase expansion logic
-            current_phase = hannibal_agent._phase
-            phase1_target_round = 50  # Target to beat Easy consistently
-            phase2_target_round = 150  # Target to beat Medium consistently
-            phase_expand_threshold = 0.7  # 70% win rate to trigger phase change
-
-            if current_phase == 1 and round_num >= phase1_target_round and recent_selfplay_winrate >= phase_expand_threshold:
-                logger.info(f"Phase 1 → 2 at round {round_num} (win rate: {recent_selfplay_winrate:.2%})")
-                hannibal_agent._phase = 2
-                hannibal_agent.expand_action_head(15)  # 15 actions for phase 2
-                # Freeze action head for first 300 rounds of new phase
-                for param in hannibal_agent.action_head.parameters():
-                    param.requires_grad = False
-
-            elif current_phase == 2 and round_num >= phase2_target_round and recent_selfplay_winrate >= phase_expand_threshold:
-                logger.info(f"Phase 2 → 3 at round {round_num} (win rate: {recent_selfplay_winrate:.2%})")
-                hannibal_agent._phase = 3
-                hannibal_agent.expand_action_head(41)  # Full 41 actions
-                # Unfreeze action head
-                for param in hannibal_agent.action_head.parameters():
-                    param.requires_grad = True
-
+        if round_num % SAVE_EPISODES == 0:
             v += 1
-            current_phase = hannibal_agent._phase
-            new_checkpoint = CHKPT_DIR / f"hannibal_p{current_phase}_v{v}.pt"
+            new_checkpoint = CHKPT_DIR / f"hannibal_v{v}.pt"
             hannibal_agent.save_checkpoint(new_checkpoint)
             prev_elo = elo_ratings.get(hannibal.name, ELO_INITIAL)
             elo_ratings[new_checkpoint.name] = prev_elo
@@ -530,11 +583,51 @@ def main():
             diversity_pick = random.sample(old_versions, min(2, len(old_versions))) if old_versions else []
             versions = top_versions + diversity_pick
             mlflow.log_metric("checkpoint_version", v, round_num)
-            mlflow.log_metric("game/recent_selfplay_winrate", recent_selfplay_winrate, step=round_num)
-            mlflow.log_metric("training/phase", current_phase, step=round_num)
+            if recent_selfplay_winrate is not None:
+                mlflow.log_metric("game/recent_selfplay_winrate", recent_selfplay_winrate, step=round_num)
             log_elo_artifact(elo_ratings)
+
+            current_checkpoint = new_checkpoint
+
+        if should_stop:
+            v += 1
+            paused_checkpoint = CHKPT_DIR / f"hannibal_v{v}.pt"
+            hannibal_agent.save_checkpoint(paused_checkpoint)
+            prev_elo = elo_ratings.get(hannibal.name, ELO_INITIAL)
+            elo_ratings[paused_checkpoint.name] = prev_elo
+            versions.append(paused_checkpoint.name)
+            current_checkpoint = paused_checkpoint
+            logger.info("Paused training and saved checkpoint.")
+            log_elo_artifact(elo_ratings)
+
+            _save_training_state(
+                round_num=round_num,
+                meat_level=meat_level,
+                v=v,
+                versions=versions,
+                stats=stats,
+                elo_ratings=elo_ratings,
+                recent_results=recent_results,
+                recent_selfplay_results=recent_selfplay_results,
+                rng=map_rng,
+                checkpoint_path=current_checkpoint,
+            )
+            break
+
+        _save_training_state(
+            round_num=round_num,
+            meat_level=meat_level,
+            v=v,
+            versions=versions,
+            stats=stats,
+            elo_ratings=elo_ratings,
+            recent_results=recent_results,
+            recent_selfplay_results=recent_selfplay_results,
+            rng=map_rng,
+            checkpoint_path=current_checkpoint,
+        )
     
-    hannibal_agent.save_checkpoint(CHKPT_DIR / f"hannibal_p{hannibal_agent._phase}_final.pt")
+    hannibal_agent.save_checkpoint(CHKPT_DIR / "hannibal_final.pt")
 
     if mlflow.active_run() is not None:
         mlflow.end_run()

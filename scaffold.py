@@ -9,11 +9,6 @@ import random
 import numpy as np
 import torch
 import torch.nn.functional as F
-try:
-    from line_profiler import profile
-except NameError:
-    def profile(func):
-        return func
 
 # ---------------------------------------------------------------------------
 # ACTION SPACE  (40 actions total)
@@ -34,7 +29,7 @@ except NameError:
 #      so saved checkpoints remain forward-compatible.
 #
 # Index → intent
-#  0  no-op
+#  0  no_op
 #  --- ECONOMY ---
 #  1  manage_economy          (train drones + return idle workers to minerals)
 #  2  saturate_gas            (build extractors + fill them to ideal)
@@ -107,6 +102,131 @@ except NameError:
 N_ACTION_PARAMS = 6  # [quantity, aggression, target_x, target_y, retreat_x, retreat_y]
 
 # For each action: tuple of (quantity_lo, quantity_hi) — aggression is always [0,1]
+ACTION_IDS = {
+    "no_op": 0,
+    "manage_economy": 1,
+    "saturate_gas": 2,
+    "ensure_supply": 3,
+    "expand": 4,
+    "train_queen": 5,
+    "inject_larva": 6,
+    "spread_creep": 7,
+    "transfuse": 8,
+    "build_spawning_pool": 9,
+    "build_roach_warren": 10,
+    "build_baneling_nest": 11,
+    "build_evolution_chamber": 12,
+    "build_spine_crawler": 13,
+    "build_spore_crawler": 14,
+    "morph_to_lair": 15,
+    "build_hydralisk_den": 16,
+    "build_spire": 17,
+    "build_lurker_den": 18,
+    "build_infestation_pit": 19,
+    "morph_to_hive": 20,
+    "build_greater_spire": 21,
+    "build_ultralisk_cavern": 22,
+    "train_zergling": 23,
+    "train_roach": 24,
+    "train_t2_air": 25,
+    "train_anti_air": 26,
+    "train_lurker": 27,
+    "train_t3_army": 28,
+    "research_pool_upgrades": 29,
+    "research_warren_upgrades": 30,
+    "research_evo_upgrades": 31,
+    "research_air_upgrades": 32,
+    "research_special": 33,
+    "attack_push": 34,
+    "defend_base": 35,
+    "harass_economy": 36,
+    "scout": 37,
+    "build_overseer": 38,
+    "train_baneling": 39,
+    "retreat_to_location": 40,
+}
+
+ACTION_NAMES = {idx: name for name, idx in ACTION_IDS.items()}
+
+# ---------------------------------------------------------------------------
+# ACTION TYPE FACTORIZATION
+#
+# Actions are grouped into high-level categories. The policy first chooses an
+# action type, then a specific action within that type. This makes the action
+# space more structured and sample-efficient.
+# ---------------------------------------------------------------------------
+ACTION_TYPE_NAMES = [
+    "macro",
+    "production",
+    "combat",
+    "tech",
+]
+ACTION_TYPE_IDS = {name: idx for idx, name in enumerate(ACTION_TYPE_NAMES)}
+
+ACTIONS_BY_TYPE = {
+    ACTION_TYPE_IDS["macro"]: [
+        0,  # no_op
+        1,  # manage_economy
+        2,  # saturate_gas
+        3,  # ensure_supply
+        4,  # expand
+        5,  # train_queen
+        6,  # inject_larva
+        7,  # spread_creep
+        8,  # transfuse
+    ],
+    ACTION_TYPE_IDS["production"]: [
+        23,  # train_zergling
+        24,  # train_roach
+        25,  # train_t2_air
+        26,  # train_anti_air (hydralisk)
+        27,  # train_lurker
+        28,  # train_t3_army
+        38,  # build_overseer
+        39,  # train_baneling
+    ],
+    ACTION_TYPE_IDS["combat"]: [
+        34,  # attack_push
+        35,  # defend_base
+        36,  # harass_economy
+        37,  # scout
+        40,  # retreat_to_location
+    ],
+    ACTION_TYPE_IDS["tech"]: [
+        9,   # build_spawning_pool
+        10,  # build_roach_warren
+        11,  # build_baneling_nest
+        12,  # build_evolution_chamber
+        13,  # build_spine_crawler
+        14,  # build_spore_crawler
+        15,  # morph_to_lair
+        16,  # build_hydralisk_den
+        17,  # build_spire
+        18,  # build_lurker_den
+        19,  # build_infestation_pit
+        20,  # morph_to_hive
+        21,  # build_greater_spire
+        22,  # build_ultralisk_cavern
+        29,  # research_pool_upgrades
+        30,  # research_warren_upgrades
+        31,  # research_evo_upgrades
+        32,  # research_air_upgrades
+        33,  # research_special
+    ],
+}
+
+ACTION_TYPE_FOR_ACTION = {}
+ACTION_LOCAL_INDEX = {}
+for type_id, actions in ACTIONS_BY_TYPE.items():
+    for local_idx, action_idx in enumerate(actions):
+        ACTION_TYPE_FOR_ACTION[action_idx] = type_id
+        ACTION_LOCAL_INDEX[action_idx] = local_idx
+
+if len(ACTION_TYPE_FOR_ACTION) != len(ACTION_NAMES):
+    missing = sorted(set(ACTION_NAMES.keys()) - set(ACTION_TYPE_FOR_ACTION.keys()))
+    raise AssertionError(f"Action type map incomplete; missing: {missing}")
+
+
 ACTION_PARAM_RANGES = {
     # economy
     1:  (1, 6),   # manage_economy: max_orders 1-6
@@ -120,7 +240,7 @@ ACTION_PARAM_RANGES = {
     26: (1, 5),   # train_anti_air (hydralisk): n 1-5
     27: (1, 3),   # train_lurker: n 1-3
     28: (1, 3),   # train_t3_army: n 1-3
-    39: (1, 4),   # train_baneling: n 1-4
+    39: (1, 4),   # train_baneling: n 1-4``
     # military – param[1] = aggression controls force-commitment threshold
     34: (1, 1),   # attack_push: aggression only
     35: (1, 1),   # defend_base: aggression only
@@ -137,12 +257,10 @@ class Scaffold(BotAI):
         min_attack_supply: float = 4.0,
         min_attack_units: int = 4,
         attack_defend_radius: float = 50.0,
-        phase: int = 3,
     ):
         super().__init__()
         self.observation_space = ((4, 64, 64), 9, max_units_tracked * 11)
         self.total_actions = 41
-        self._phase = phase
         self.max_units_tracked = max_units_tracked
         self.unit_command_uses_self_do = True
 
@@ -161,11 +279,17 @@ class Scaffold(BotAI):
             "expansion":                  1.00,
             "defense_kills":              0.50,
 
+            # ── Tech progress / gas spend ─────────────────────────────────
+            "tech_progress":      0.75,
+            "tech_structures":    0.20,
+            "gas_spent":          0.002,
+
             # ── Penalty terms ───────────────────────────────────────────────
             "losses":             -0.10,
             "worker_loss":        -0.15,
             "supply_penalty":     -0.20,
             "low_worker_penalty": -0.10,
+            "failed_action":      -0.02,
 
             # ── Milestone bonuses (one-time) ────────────────────────────────
             "worker_milestone_32": 0.50,
@@ -215,7 +339,6 @@ class Scaffold(BotAI):
     # OBSERVATION
     # =========================================================================
 
-    @profile
     def get_observation(self):
         target_h = self.observation_space[0][1]
         target_w = self.observation_space[0][2]
@@ -323,25 +446,13 @@ class Scaffold(BotAI):
     # ACTION DISPATCH
     # =========================================================================
 
-    ACTION_NAMES = {
-        0: "no-op", 1: "manage_economy", 2: "saturate_gas", 3: "ensure_supply",
-        4: "expand", 5: "train_queen", 6: "inject_larva", 7: "spread_creep",
-        8: "transfuse", 9: "build_spawning_pool", 10: "build_roach_warren",
-        11: "build_baneling_nest", 12: "build_evolution_chamber", 13: "build_spine_crawler",
-        14: "build_spore_crawler", 15: "morph_to_lair", 16: "build_hydralisk_den",
-        17: "build_spire", 18: "build_lurker_den", 19: "build_infestation_pit",
-        20: "morph_to_hive", 21: "build_greater_spire", 22: "build_ultralisk_cavern",
-        23: "train_zergling", 24: "train_roach", 25: "train_t2_air", 26: "train_anti_air",
-        27: "train_lurker", 28: "train_t3_army", 29: "research_pool_upgrades",
-        30: "research_warren_upgrades", 31: "research_evo_upgrades", 32: "research_air_upgrades",
-        33: "research_special", 34: "attack_push", 35: "defend_base", 36: "harass_economy",
-        37: "scout", 38: "build_overseer", 39: "train_baneling",
-        40: "retreat_to_location",
-    }
+    ACTION_NAMES = ACTION_NAMES
 
     @staticmethod
     def _decode_param(raw: float, lo: int, hi: int) -> int:
         """Map a sigmoid output in [0, 1] to an integer in [lo, hi]."""
+        if not np.isfinite(raw):
+            return lo
         return max(lo, min(hi, round(lo + raw * (hi - lo))))
 
     async def _execute_action(self, action_idx: int, action_params=None):
@@ -368,6 +479,19 @@ class Scaffold(BotAI):
                 p0, p1, p2, p3, p4, p5 = 0.5, 0.5, 0.0, 0.0, 0.0, 0.0
         else:
             p0, p1, p2, p3, p4, p5 = 0.5, 0.5, 0.0, 0.0, 0.0, 0.0
+
+        if not np.isfinite(p0):
+            p0 = 0.5
+        if not np.isfinite(p1):
+            p1 = 0.5
+        if not np.isfinite(p2):
+            p2 = 0.0
+        if not np.isfinite(p3):
+            p3 = 0.0
+        if not np.isfinite(p4):
+            p4 = 0.0
+        if not np.isfinite(p5):
+            p5 = 0.0
 
         def qty(lo, hi):
             return self._decode_param(p0, lo, hi)
@@ -424,10 +548,20 @@ class Scaffold(BotAI):
         # a larger army; high p1 = attack with fewer units.
         # location from p2,p3 (normalized 0-1 map coords); if both < 0.01, auto-detect
         if action_idx == 34:
-            # Phase 1: hard-code attack to enemy bases, ignore params
-            if self._phase == 1:
-                return await self._attack_phase1()
             target = _get_position_from_params(p2, p3)
+            if target is not None:
+                # Only trust param targets when they land near a real enemy target.
+                snap_distance = 12.0
+                snapped = None
+                if self.enemy_units:
+                    candidate = self.enemy_units.closest_to(target).position
+                    if candidate.distance_to(target) <= snap_distance:
+                        snapped = candidate
+                if snapped is None and self.enemy_structures:
+                    candidate = self.enemy_structures.closest_to(target).position
+                    if candidate.distance_to(target) <= snap_distance:
+                        snapped = candidate
+                target = snapped
             return await self.attack_move(aggression=p1, target=target)
         if action_idx == 35:  return await self.defend_base(aggression=p1)
         if action_idx == 36:  return await self.harass_economy(max_units=qty(1, 8))
@@ -447,24 +581,6 @@ class Scaffold(BotAI):
     async def get_action_mask(self) -> torch.Tensor:
         """Return a boolean mask where True = action is legal right now."""
         mask = torch.ones(self.total_actions, dtype=torch.bool)
-
-        # ── phase-based action enablement ─────────────────────────────────────────
-        # Phase 1 (8 actions): 0, 1, 3, 4, 9, 23, 34, 35
-        # Phase 2 (15 actions): adds 2, 5, 6, 7, 11, 29, 39
-        # Phase 3 (full): all actions
-        valid_indices_phase1 = {0, 1, 3, 4, 9, 23, 34, 35}
-        valid_indices_phase2 = valid_indices_phase1 | {2, 5, 6, 7, 11, 29, 39}
-        if self._phase == 1:
-            valid_indices = valid_indices_phase1
-        elif self._phase == 2:
-            valid_indices = valid_indices_phase2
-        else:
-            valid_indices = None  # full actions
-
-        if valid_indices is not None:
-            for i in range(self.total_actions):
-                if i not in valid_indices:
-                    mask[i] = False
 
         # ── pre-compute shared predicates ────────────────────────────────────
         has_pool          = self.structures(UnitTypeId.SPAWNINGPOOL).exists
@@ -495,6 +611,7 @@ class Scaffold(BotAI):
         army_count        = self.units.of_type(set(self.army_units)).ready.amount
         army_supply       = float(self.supply_army)
         has_mutalisk      = self.units(UnitTypeId.MUTALISK).ready.exists
+        baneling_count    = self.units(UnitTypeId.BANELING).ready.amount
 
         # Unclaimed geyser check (needed for saturate_gas)
         extractors_exist = self.structures(UnitTypeId.EXTRACTOR)
@@ -593,8 +710,7 @@ class Scaffold(BotAI):
 
         # ── 13: build_spine_crawler ──────────────────────────────────────────
         if (
-            self.structures(UnitTypeId.SPINECRAWLER).exists
-            or self.already_pending(UnitTypeId.SPINECRAWLER)
+            self.already_pending(UnitTypeId.SPINECRAWLER)
             or not has_hatchery or not has_workers
             or not self.can_afford(UnitTypeId.SPINECRAWLER)
             or not has_pool_ready
@@ -603,10 +719,10 @@ class Scaffold(BotAI):
 
         # ── 14: build_spore_crawler ──────────────────────────────────────────
         if (
-            self.structures(UnitTypeId.SPORECRAWLER).exists
-            or self.already_pending(UnitTypeId.SPORECRAWLER)
+            self.already_pending(UnitTypeId.SPORECRAWLER)
             or not has_hatchery or not has_workers
             or not self.can_afford(UnitTypeId.SPORECRAWLER)
+            or not has_pool_ready
         ):
             mask[14] = False
 
@@ -683,17 +799,17 @@ class Scaffold(BotAI):
             mask[23] = False
 
         # ── 24: train_roach ──────────────────────────────────────────────────
-        if not has_roach_warren_r or not has_larva or not self.can_afford(UnitTypeId.ROACH):
+        if not has_roach_warren_r or not has_larva:
             mask[24] = False
 
         # ── 25: train_t2_air (mutalisk or corruptor) ─────────────────────────
-        can_muta = has_spire_r and has_larva and self.can_afford(UnitTypeId.MUTALISK)
-        can_corr = has_spire_r and has_larva and self.can_afford(UnitTypeId.CORRUPTOR)
+        can_muta = has_spire_r and has_larva
+        can_corr = has_spire_r and has_larva
         if not (can_muta or can_corr):
             mask[25] = False
 
         # ── 26: train_hydralisk ──────────────────────────────────────────────
-        if not has_hydra_den_r or not has_larva or not self.can_afford(UnitTypeId.HYDRALISK):
+        if not has_hydra_den_r or not has_larva:
             mask[26] = False
 
         # ── 27: train_lurker ─────────────────────────────────────────────────
@@ -701,9 +817,9 @@ class Scaffold(BotAI):
             mask[27] = False
 
         # ── 28: train_t3_army (ultra/broodlord/infestor) ─────────────────────
-        can_ultra  = has_ultralisk_cavern_r and has_larva and self.can_afford(UnitTypeId.ULTRALISK)
-        can_bl     = has_greater_spire_r and has_corruptor and self.can_afford(UnitTypeId.BROODLORD)
-        can_infest = has_infestation_pit_r and has_larva and self.can_afford(UnitTypeId.INFESTOR)
+        can_ultra  = has_ultralisk_cavern_r and has_larva
+        can_bl     = has_greater_spire_r and has_corruptor
+        can_infest = has_infestation_pit_r and has_larva
         if not (can_ultra or can_bl or can_infest):
             mask[28] = False
 
@@ -809,6 +925,18 @@ class Scaffold(BotAI):
             or not self.can_afford(UnitTypeId.OVERSEER)
         ):
             mask[38] = False
+
+        # ── 39: train_baneling ───────────────────────────────────────────────
+        # Only allow if we have nest + lings, and banelings are not over the cap.
+        baneling_ratio_cap = 0.30
+        baneling_ratio = baneling_count / max(1, army_count)
+        if (
+            not has_baneling_nest_r
+            or not has_zergling
+            or not self.can_afford(UnitTypeId.BANELING)
+            or baneling_ratio >= baneling_ratio_cap
+        ):
+            mask[39] = False
 
         # ── 40: retreat_to_location ─────────────────────────────────────────
         # Requires army (like attack_move)
@@ -970,8 +1098,17 @@ class Scaffold(BotAI):
             [[t.position.x, t.position.y] for t in tumors], dtype=np.float32
         ) if tumors else None
 
-        # Candidate cells: anywhere creep exists
-        ys, xs = np.where(creep_arr > 0)
+        # Candidate cells: creep edge (adjacent to non-creep)
+        creep_bool = creep_arr > 0
+        if creep_bool.size == 0:
+            return False
+        pad = np.pad(creep_bool, 1, mode="constant", constant_values=False)
+        up = pad[:-2, 1:-1]
+        down = pad[2:, 1:-1]
+        left = pad[1:-1, :-2]
+        right = pad[1:-1, 2:]
+        edge_mask = creep_bool & (~up | ~down | ~left | ~right)
+        ys, xs = np.where(edge_mask)
         if len(xs) == 0:
             return False
 
@@ -1058,19 +1195,49 @@ class Scaffold(BotAI):
         return bool(await self.build(UnitTypeId.EVOLUTIONCHAMBER, near=pos))
 
     async def build_spine_crawler(self) -> bool:
-        if self.structures(UnitTypeId.SPINECRAWLER).exists or self.already_pending(UnitTypeId.SPINECRAWLER):
+        if self.already_pending(UnitTypeId.SPINECRAWLER):
             return False
-        if not self.can_afford(UnitTypeId.SPINECRAWLER) or not self.townhalls.ready or not self.workers:
+        if (
+            not self.structures(UnitTypeId.SPAWNINGPOOL).ready
+            or not self.can_afford(UnitTypeId.SPINECRAWLER)
+            or not self.townhalls.ready
+            or not self.workers
+        ):
             return False
-        pos = self.townhalls.ready.first.position.towards(self.game_info.map_center, 7)
+        max_spines_per_base = 2
+        defense_radius = 10
+        target_th = None
+        for th in self.townhalls.ready:
+            nearby_spines = self.structures(UnitTypeId.SPINECRAWLER).closer_than(defense_radius, th.position)
+            if nearby_spines.amount < max_spines_per_base:
+                target_th = th
+                break
+        if target_th is None:
+            return False
+        pos = target_th.position.towards(self.game_info.map_center, 7)
         return bool(await self.build(UnitTypeId.SPINECRAWLER, near=pos))
 
     async def build_spore_crawler(self) -> bool:
-        if self.structures(UnitTypeId.SPORECRAWLER).exists or self.already_pending(UnitTypeId.SPORECRAWLER):
+        if self.already_pending(UnitTypeId.SPORECRAWLER):
             return False
-        if not self.can_afford(UnitTypeId.SPORECRAWLER) or not self.townhalls.ready or not self.workers:
+        if (
+            not self.structures(UnitTypeId.SPAWNINGPOOL).ready
+            or not self.can_afford(UnitTypeId.SPORECRAWLER)
+            or not self.townhalls.ready
+            or not self.workers
+        ):
             return False
-        pos = self.townhalls.ready.first.position.towards(self.game_info.map_center, 7)
+        max_spores_per_base = 2
+        defense_radius = 10
+        target_th = None
+        for th in self.townhalls.ready:
+            nearby_spores = self.structures(UnitTypeId.SPORECRAWLER).closer_than(defense_radius, th.position)
+            if nearby_spores.amount < max_spores_per_base:
+                target_th = th
+                break
+        if target_th is None:
+            return False
+        pos = target_th.position.towards(self.game_info.map_center, 7)
         return bool(await self.build(UnitTypeId.SPORECRAWLER, near=pos))
 
     async def morph_to_lair(self) -> bool:
@@ -1198,14 +1365,18 @@ class Scaffold(BotAI):
         if not self.structures(UnitTypeId.SPIRE).ready:
             return False
         issued = False
+        enemy_has_air = self.enemy_units.filter(lambda u: u.is_flying).exists
         for _ in range(max(1, n)):
             larva = self._available_larva()
             if not larva or self.supply_left < 2:
                 break
-            if self.can_afford(UnitTypeId.MUTALISK):
+            if enemy_has_air and self.can_afford(UnitTypeId.CORRUPTOR):
+                self.do(larva.random.train(UnitTypeId.CORRUPTOR))
+                issued = True
+            elif self.can_afford(UnitTypeId.MUTALISK):
                 self.do(larva.random.train(UnitTypeId.MUTALISK))
                 issued = True
-            elif self.can_afford(UnitTypeId.CORRUPTOR) and not self.can_afford(UnitTypeId.MUTALISK):
+            elif self.can_afford(UnitTypeId.CORRUPTOR):
                 self.do(larva.random.train(UnitTypeId.CORRUPTOR))
                 issued = True
             else:
@@ -1403,7 +1574,8 @@ class Scaffold(BotAI):
                     target_unit = ground_enemies.closest_to(reference_point) if ground_enemies else None
                 if target_unit is not None:
                     target = target_unit.position
-            elif self.enemy_structures:
+
+            if target is None and self.enemy_structures:
                 townhall_types = {
                     UnitTypeId.HATCHERY, UnitTypeId.LAIR, UnitTypeId.HIVE,
                     UnitTypeId.NEXUS, UnitTypeId.COMMANDCENTER,
@@ -1411,9 +1583,9 @@ class Scaffold(BotAI):
                 }
                 key_targets = self.enemy_structures.of_type(townhall_types)
                 target = (key_targets.first if key_targets else self.enemy_structures.first).position
-            elif self.enemy_start_locations:
+            if target is None and self.enemy_start_locations:
                 target = self.enemy_start_locations[0]
-            else:
+            if target is None:
                 return False
 
         if retreat_to is not None and target is None:
@@ -1423,7 +1595,7 @@ class Scaffold(BotAI):
 
         # Check for flying enemies near target - ground-only units shouldn't attack them
         attack_target = target
-        if self.enemy_units:
+        if self.enemy_units and target is not None:
             enemies_near_target = self.enemy_units.closer_than(10, target)
             flying_near_target = enemies_near_target.filter(lambda u: u.is_flying)
             ground_near_target = enemies_near_target.filter(lambda u: not u.is_flying)
@@ -1614,6 +1786,7 @@ class Scaffold(BotAI):
                         + float(getattr(score, "lost_vespene_army", 0.0)))
         lost_workers = (float(getattr(score, "lost_minerals_economy", 0.0))
                         + float(getattr(score, "lost_vespene_economy", 0.0)))
+        spent_vespene = float(getattr(score, "spent_vespene", 0.0))
         hatcheries   = float(self.townhalls.amount)
         supply_used  = self.supply_used
         supply_cap   = self.supply_cap
@@ -1637,6 +1810,15 @@ class Scaffold(BotAI):
         else:
             tech_level = 0.0
 
+        tech_structures = (
+            float(self.structures(UnitTypeId.LAIR).ready.amount)
+            + float(self.structures(UnitTypeId.HIVE).ready.amount)
+            + float(self.structures(UnitTypeId.SPIRE).ready.amount)
+            + float(self.structures(UnitTypeId.GREATERSPIRE).ready.amount)
+            + float(self.structures(UnitTypeId.HYDRALISKDEN).ready.amount)
+            + float(self.structures(UnitTypeId.INFESTATIONPIT).ready.amount)
+        )
+
         enemy_near_base = 0.0
         if self.townhalls and self.enemy_units:
             for th in self.townhalls:
@@ -1651,6 +1833,7 @@ class Scaffold(BotAI):
             "enemy_structures_destroyed": structure_kills,
             "lost_army": lost_army,
             "lost_workers": lost_workers,
+            "spent_vespene": spent_vespene,
             "hatcheries": hatcheries,
             "supply_used": float(supply_used),
             "supply_cap": float(supply_cap),
@@ -1659,6 +1842,7 @@ class Scaffold(BotAI):
             "queen_count": float(self.units(UnitTypeId.QUEEN).ready.amount),
             "income_rate": income_rate,
             "tech_level": tech_level,
+            "tech_structures": tech_structures,
             "total_damage_dealt": float(getattr(score, "total_damage_dealt_life", 0.0))
                                   + float(getattr(score, "total_damage_dealt_shields", 0.0)),
             "enemy_near_base": enemy_near_base,
@@ -1696,12 +1880,24 @@ class Scaffold(BotAI):
 
         reward = self._potential(current) - self._potential(self._prev_metrics)
 
+        tech_delta = current.get("tech_level", 0.0) - self._prev_metrics.get("tech_level", 0.0)
+        reward += self._reward_weights.get("tech_progress", 0.0) * tech_delta
+
+        tech_struct_delta = current.get("tech_structures", 0.0) - self._prev_metrics.get("tech_structures", 0.0)
+        reward += self._reward_weights.get("tech_structures", 0.0) * tech_struct_delta
+
+        gas_spent_delta = current.get("spent_vespene", 0.0) - self._prev_metrics.get("spent_vespene", 0.0)
+        reward += self._reward_weights.get("gas_spent", 0.0) * max(0.0, gas_spent_delta)
+
         score = self.state.score
         curr_damage = (float(getattr(score, "total_damage_dealt_life", 0.0))
                        + float(getattr(score, "total_damage_dealt_shields", 0.0)))
         prev_damage = self._prev_metrics.get("total_damage_dealt", 0.0)
         damage_delta = max(0.0, curr_damage - prev_damage)
         reward += self._reward_weights.get("damage_dealt", 0.0) * damage_delta
+
+        if not action_succeeded and action_idx >= 0:
+            reward += self._reward_weights.get("failed_action", 0.0)
 
         self._prev_metrics            = current
         self._prev_minerals           = self.minerals

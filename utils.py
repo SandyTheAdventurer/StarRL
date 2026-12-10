@@ -268,6 +268,20 @@ class DiscreteHead(nn.Module):
         log_probs = dist.log_prob(sample)
         return sample, log_probs
 
+class FactorizedActionHead(nn.Module):
+    """Two-stage categorical head for factorized action selection."""
+    def __init__(self, input_dim: int, action_type_sizes: list[int]):
+        super().__init__()
+        self.type_head = nn.Linear(input_dim, len(action_type_sizes))
+        self.action_heads = nn.ModuleList(
+            [nn.Linear(input_dim, size) for size in action_type_sizes]
+        )
+
+    def forward(self, x):
+        type_logits = self.type_head(x)
+        action_logits = [head(x) for head in self.action_heads]
+        return type_logits, action_logits
+
 class MultiBinaryHead(nn.Module):
     def __init__(self, input_dim, output_dim):
         super().__init__()
@@ -380,3 +394,4 @@ class CrossAttentionFusion(nn.Module):
         query = self.fusion_token.expand(tokens.size(0), -1, -1)
         attn_out, _ = self.attn(query, tokens, tokens, need_weights=False)
         return (query + attn_out).squeeze(1)
+    

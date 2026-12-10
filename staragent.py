@@ -1,19 +1,31 @@
-from scaffold import Scaffold, N_ACTION_PARAMS, ACTION_PARAM_RANGES
+from scaffold import (
+    Scaffold,
+    N_ACTION_PARAMS,
+    ACTION_PARAM_RANGES,
+    ACTION_TYPE_NAMES,
+    ACTIONS_BY_TYPE,
+    ACTION_TYPE_FOR_ACTION,
+    ACTION_LOCAL_INDEX,
+)
 import torch
 from itertools import chain
 from sc2.data import Result
 from sc2.ids.unit_typeid import UnitTypeId
 from sc2.position import Point2
-from utils import MLP, ImageFeatureExtractor, DiscreteHead, EntityEncoder, RolloutBuffer, RunningMeanStd, CrossAttentionFusion
+from utils import (
+    MLP,
+    ImageFeatureExtractor,
+    FactorizedActionHead,
+    EntityEncoder,
+    RolloutBuffer,
+    RunningMeanStd,
+    CrossAttentionFusion,
+)
 from torch.amp import autocast, GradScaler
 import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
-try:
-    from line_profiler import profile
-except Exception:
-    def profile(func):
-        return func
+ 
 
 try:
     import mlflow
@@ -62,16 +74,16 @@ class StarAgent(Scaffold):
     def __init__(self,
                 name = "StarAgent",
                 lr = 3e-4,
-                n_layers = 6,
-                hidden_channels = 64,
+                n_layers = 8,
+                hidden_channels = 128,
                 hidden_size = 512,
-                n_lstm_layers = 2,
-                n_transformer_layers = 1,
-                n_critic_layers = 4,
+                n_lstm_layers = 3,
+                n_transformer_layers = 2,
+                n_critic_layers = 6,
                 critic_hidden_size = 512,
                 n_heads = 2,
-                transformer_hidden_size = 64,
-                lstm_hidden_size = 128,
+                transformer_hidden_size = 128,
+                lstm_hidden_size = 1024,
                 rollout_size = 2048,
                 minibatch_size = 256,
                 seq_len = 64,
@@ -79,10 +91,9 @@ class StarAgent(Scaffold):
                 reward_weights = None,
                 train_mode = True,
                 use_critic: bool = True,
-                min_attack_supply: float = 4.0,
-                min_attack_units: int = 4,
+                min_attack_supply: float = 16.0,
+                min_attack_units: int = 12,
                 attack_defend_radius: float = 30.0,
-                phase: int = 3,
                 normalize_returns = True,
                 log_mlflow = True,
                 device = 'cuda' if torch.cuda.is_available() else 'cpu',
@@ -106,6 +117,7 @@ class StarAgent(Scaffold):
                 entropy_target: float | None = None,
                 param_supervised_coef: float = 0.1,
                 ppo_epochs: int = 3,
+                enable_coords: bool = True,
                 log_level = 0):
         super().__init__(
             max_units_tracked,
@@ -114,7 +126,6 @@ class StarAgent(Scaffold):
             min_attack_supply=min_attack_supply,
             min_attack_units=min_attack_units,
             attack_defend_radius=attack_defend_radius,
-            phase=phase,
         )
 
         self.name = name
@@ -155,14 +166,17 @@ class StarAgent(Scaffold):
         self.lr_schedule = lr_schedule
         self.lr_warmup_steps = lr_warmup_steps
         self.entropy_target = entropy_target
+        self._entropy_target_base = entropy_target
         self._use_return_normalization = normalize_returns
         self.ent_coef = ent_coef
         self._ent_coef_adaptive = ent_coef
+        self._ent_coef_base = ent_coef
         self.vf_coef = vf_coef
         self.clip_range_vf = clip_range_vf
         self.normalize_advantage = normalize_advantage
         self.target_kl = target_kl
         self.param_supervised_coef = param_supervised_coef
+        self.enable_coords = bool(enable_coords)
 
         self.rollout_buffer = RolloutBuffer(device=buffer_device)
         self.rollout_buffer.reset()
@@ -223,14 +237,15 @@ class StarAgent(Scaffold):
                 init_orthogonal=True,
         )
 
-        self.action_head = DiscreteHead(
-                input_dim=hidden_size,
-                output_dim=self.total_actions
-        )
         self.param_head = ParameterHead(
             input_dim=hidden_size,
             n_params=N_ACTION_PARAMS,
             hidden_dim=128,
+        )
+        self.action_type_sizes = [len(ACTIONS_BY_TYPE[idx]) for idx in range(len(ACTION_TYPE_NAMES))]
+        self.factorized_action_head = FactorizedActionHead(
+            input_dim=hidden_size,
+            action_type_sizes=self.action_type_sizes,
         )
         self.train_mode = train_mode
         modules = [
@@ -241,7 +256,7 @@ class StarAgent(Scaffold):
             self.fusion_norm,
             self.lstm,
             self.mlp,
-            self.action_head,
+            self.factorized_action_head,
             self.param_head,
         ]
         if self.use_critic:
@@ -261,7 +276,7 @@ class StarAgent(Scaffold):
             self.fusion_norm.parameters(),
             self.lstm.parameters(),
             self.mlp.parameters(),
-            self.action_head.parameters(),
+            self.factorized_action_head.parameters(),
             self.param_head.parameters(),
         ))
         if self.use_critic:
@@ -415,31 +430,6 @@ class StarAgent(Scaffold):
         y = float(point.y) / float(map_size.height)
         return float(np.clip(x, 0.0, 1.0)), float(np.clip(y, 0.0, 1.0))
 
-    def _phase1_attack_target(self) -> Point2 | None:
-        army = self.units.of_type(set(self.army_units)).ready
-        if not army or len(army) < self._min_attack_units:
-            return None
-
-        if self.enemy_units:
-            targets = [u.position for u in self.enemy_units]
-            return army.center.closest(Point2(targets)) if targets else None
-
-        if self.enemy_structures:
-            townhall_types = {
-                UnitTypeId.HATCHERY, UnitTypeId.LAIR, UnitTypeId.HIVE,
-                UnitTypeId.NEXUS, UnitTypeId.COMMANDCENTER,
-                UnitTypeId.ORBITALCOMMAND, UnitTypeId.PLANETARYFORTRESS,
-            }
-            key_structures = list(self.enemy_structures.of_type(townhall_types))
-            other_structures = list(self.enemy_structures.filter(lambda u: u.type_id not in townhall_types))
-            all_targets = [s.position for s in key_structures + other_structures]
-            return army.center.closest(Point2(all_targets)) if all_targets else None
-
-        if self.enemy_start_locations:
-            return army.center.closest(self.enemy_start_locations)
-
-        return None
-
     def _default_attack_target(self) -> Point2 | None:
         army = self.units.of_type(set(self.army_units)).ready
         if not army:
@@ -473,12 +463,8 @@ class StarAgent(Scaffold):
         else:
             targets[0] = 0.5
 
-        if action_idx == 34 and self._phase == 1:
-            targets[1] = 0.0
-            target_point = self._phase1_attack_target()
-        else:
-            targets[1] = 0.5
-            target_point = self._default_attack_target() if action_idx == 34 else None
+        targets[1] = 0.5
+        target_point = self._default_attack_target() if action_idx == 34 else None
 
         if action_idx == 34 and target_point is not None:
             targets[2], targets[3] = self._normalize_point(target_point)
@@ -501,13 +487,14 @@ class StarAgent(Scaffold):
         self.fusion_norm.load_state_dict(checkpoint['fusion_norm'])
         self._get_unwrapped(self.lstm).load_state_dict(checkpoint['lstm'])
         self._get_unwrapped(self.mlp).load_state_dict(checkpoint['mlp'])
-        try:
-            self.action_head.load_state_dict(checkpoint['action_head'])
-        except RuntimeError as exc:
-            print(
-                f"Warning: action_head mismatch in {checkpoint_path}: {exc}. "
-                "Keeping current action_head weights."
-            )
+        if 'factorized_action_head' in checkpoint:
+            try:
+                self.factorized_action_head.load_state_dict(checkpoint['factorized_action_head'])
+            except RuntimeError as exc:
+                print(
+                    f"Warning: factorized_action_head mismatch in {checkpoint_path}: {exc}. "
+                    "Keeping current factorized_action_head weights."
+                )
         if 'param_head' in checkpoint:
             try:
                 self.param_head.load_state_dict(checkpoint['param_head'])
@@ -536,10 +523,15 @@ class StarAgent(Scaffold):
                     f"Warning: scheduler state mismatch in {checkpoint_path}: {exc}. "
                     "Skipping scheduler load."
                 )
-        if 'phase' in checkpoint:
-            self._phase = checkpoint['phase']
         if 'total_actions' in checkpoint:
-            self.total_actions = checkpoint['total_actions']
+            loaded_total = checkpoint['total_actions']
+            if loaded_total == self.total_actions:
+                self.total_actions = loaded_total
+            else:
+                print(
+                    f"Warning: checkpoint total_actions ({loaded_total}) "
+                    f"!= expected total_actions ({self.total_actions}); keeping current total_actions."
+                )
     def save_checkpoint(self, checkpoint_path):
         checkpoint = {
             'image_extractor': self._get_unwrapped(self.image_extractor).state_dict(),
@@ -549,61 +541,15 @@ class StarAgent(Scaffold):
             'fusion_norm': self.fusion_norm.state_dict(),
             'lstm': self._get_unwrapped(self.lstm).state_dict(),
             'mlp': self._get_unwrapped(self.mlp).state_dict(),
-            'action_head': self.action_head.state_dict(),
+            'factorized_action_head': self.factorized_action_head.state_dict(),
             'param_head': self.param_head.state_dict(),
             'critic': self._get_unwrapped(self.critic).state_dict(),
             'optimizer': self.optimizer.state_dict(),
             'scheduler': self.scheduler.state_dict(),
-            'phase': self._phase,
             'total_actions': self.total_actions,
         }
         torch.save(checkpoint, checkpoint_path)
 
-    def expand_action_head(self, new_total_actions: int) -> None:
-        """Expand action head from current size to new_total_actions.
-
-        Preserves weights for indices 0-7 (core actions), initializes
-        new indices with small random noise.
-        """
-        old_total = self.total_actions
-        if new_total_actions <= old_total:
-            print(f"Warning: new_total_actions ({new_total_actions}) <= old ({old_total}). No expansion.")
-            return
-
-        old_head_weight = self.action_head.linear.weight.data
-        old_head_bias = self.action_head.linear.bias.data
-
-        new_head_weight = torch.zeros(new_total_actions, old_head_weight.shape[1], device=old_head_weight.device)
-        new_head_bias = torch.zeros(new_total_actions, device=old_head_bias.device)
-
-        # Preserve core action indices 0-7
-        preserve_indices = min(8, old_total)
-        new_head_weight[:preserve_indices] = old_head_weight[:preserve_indices]
-        new_head_bias[:preserve_indices] = old_head_bias[:preserve_indices]
-
-        # Initialize new indices with small random noise
-        with torch.no_grad():
-            new_head_weight[preserve_indices:] = torch.randn(
-                new_total_actions - preserve_indices,
-                old_head_weight.shape[1],
-                device=old_head_weight.device
-            ) * 0.01
-            new_head_bias[preserve_indices:] = torch.randn(
-                new_total_actions - preserve_indices,
-                device=old_head_bias.device
-            ) * 0.01
-
-        self.action_head.linear = nn.Linear(old_head_weight.shape[1], new_total_actions).to(self.device)
-        with torch.no_grad():
-            self.action_head.linear.weight.copy_(new_head_weight)
-            self.action_head.linear.bias.copy_(new_head_bias)
-
-        self.total_actions = new_total_actions
-        print(f"Expanded action head from {old_total} to {new_total_actions} actions")
-        print(f"  - Preserved weights for indices 0-{preserve_indices-1}")
-        print(f"  - Initialized new indices {preserve_indices}-{new_total_actions-1} with random noise")
-
-    @profile
     def choose_action(self, image, resources, entities, action_mask=None):
         image = torch.from_numpy(image).unsqueeze(0).to(self.device, dtype=torch.float32)
         resources = torch.from_numpy(resources).unsqueeze(0).to(self.device, dtype=torch.float32)
@@ -639,17 +585,70 @@ class StarAgent(Scaffold):
 
             mlp_out = self.mlp(lstm_out)
 
-            # ── Discrete action ──────────────────────────────────────────────
-            logits = self.action_head.linear(mlp_out)
-            logits_min = torch.finfo(logits.dtype).min
-            logits = torch.nan_to_num(logits, nan=logits_min, posinf=logits_min, neginf=logits_min)
-            logits = logits.masked_fill(~action_mask, logits_min)
-            dist = torch.distributions.Categorical(logits=logits)
-            action = dist.sample()
-            log_probs = dist.log_prob(action)
+            # ── Factorized discrete action ───────────────────────────────────
+            type_logits, action_logits_list = self.factorized_action_head(mlp_out)
+            type_logits_min = torch.finfo(type_logits.dtype).min
+            type_logits = torch.nan_to_num(
+                type_logits,
+                nan=type_logits_min,
+                posinf=type_logits_min,
+                neginf=type_logits_min,
+            )
+
+            per_type_masks = []
+            for type_id in range(len(ACTION_TYPE_NAMES)):
+                type_actions = ACTIONS_BY_TYPE[type_id]
+                per_type_masks.append(action_mask[type_actions])
+
+            type_valid = torch.tensor(
+                [mask.any().item() for mask in per_type_masks],
+                device=self.device,
+                dtype=torch.bool,
+            )
+            if not type_valid.any().item():
+                type_valid = torch.zeros_like(type_valid)
+                type_valid[0] = True
+            type_logits = type_logits.masked_fill(~type_valid, type_logits_min)
+
+            type_dist = torch.distributions.Categorical(logits=type_logits)
+            type_sample = type_dist.sample()
+            type_log_prob = type_dist.log_prob(type_sample)
+
+            chosen_type = int(type_sample.item())
+            action_logits = action_logits_list[chosen_type]
+            action_logits_min = torch.finfo(action_logits.dtype).min
+            action_logits = torch.nan_to_num(
+                action_logits,
+                nan=action_logits_min,
+                posinf=action_logits_min,
+                neginf=action_logits_min,
+            )
+            action_mask_local = per_type_masks[chosen_type]
+            if not action_mask_local.any().item():
+                action_mask_local = torch.zeros_like(action_mask_local)
+                action_mask_local[0] = True
+            action_logits = action_logits.masked_fill(~action_mask_local, action_logits_min)
+            action_dist = torch.distributions.Categorical(logits=action_logits)
+            action_local = action_dist.sample()
+            action_log_prob = action_dist.log_prob(action_local)
+
+            action_idx = ACTIONS_BY_TYPE[chosen_type][int(action_local.item())]
+            action = torch.as_tensor([action_idx], device=self.device, dtype=torch.long)
+            log_probs = type_log_prob + action_log_prob
 
             # ── Continuous action parameters ─────────────────────────────────
-            action_params, param_log_prob = self.param_head.sample(mlp_out)
+            if self.enable_coords:
+                action_params, param_log_prob = self.param_head.sample(mlp_out)
+                action_params = torch.nan_to_num(action_params, nan=0.5, posinf=1.0, neginf=0.0)
+                param_log_prob = torch.nan_to_num(param_log_prob, nan=0.0, posinf=0.0, neginf=0.0)
+            else:
+                action_params = torch.full(
+                    (1, N_ACTION_PARAMS),
+                    0.5,
+                    device=self.device,
+                    dtype=torch.float32,
+                )
+                param_log_prob = torch.zeros((1,), device=self.device, dtype=torch.float32)
 
             if self.use_critic:
                 value = self.critic(lstm_out)
@@ -684,34 +683,7 @@ class StarAgent(Scaffold):
             value = self.critic(lstm_out)
 
         return value.squeeze(-1)
-
-    def evaluate(self, image, resources, entities, mask, action, lstm_state):
-        image_features = self.image_extractor(image)
-        resource_features = self.resource_extractor(resources)
-        entity_features = self.entity_extractor(entities, mask=mask)
-
-        combined = self._fuse_features(image_features, resource_features, entity_features)
-
-        combined = combined.unsqueeze(1)
-
-        lstm_out, lstm_state = self.lstm(combined, lstm_state)
-        lstm_out = lstm_out.squeeze(1)
-
-        mlp_out = self.mlp(lstm_out)
-
-        logits = self.action_head.linear(mlp_out)
-        dist = torch.distributions.Categorical(logits=logits)
-
-        log_prob = dist.log_prob(action)
-        entropy = dist.entropy()
-
-        if self.use_critic:
-            value = self.critic(lstm_out)
-            return log_prob, entropy, value.squeeze(-1), lstm_state
-        value = torch.zeros((lstm_out.shape[0],), device=lstm_out.device, dtype=lstm_out.dtype)
-        return log_prob, entropy, value, lstm_state
     
-    @profile
     def ppo_update(
         self,
         epochs=5,
@@ -756,6 +728,8 @@ class StarAgent(Scaffold):
             return tensor.to(device=target_device, dtype=dtype)
 
         actions       = _maybe_to_device(torch.stack(self.rollout_buffer.actions))
+        action_types  = _maybe_to_device(torch.stack(self.rollout_buffer.action_types))
+        action_locals = _maybe_to_device(torch.stack(self.rollout_buffer.action_locals))
         old_log_probs = _maybe_to_device(torch.stack(self.rollout_buffer.log_probs))
         rewards       = _maybe_to_device(torch.stack(self.rollout_buffer.rewards))
         dones         = _maybe_to_device(torch.stack(self.rollout_buffer.dones))
@@ -766,11 +740,13 @@ class StarAgent(Scaffold):
         _buf_plp       = getattr(self.rollout_buffer, 'param_log_probs', None)
         _buf_targets   = getattr(self.rollout_buffer, 'param_targets', None)
         has_params = (
-            _buf_params is not None
+            self.enable_coords
+            and _buf_params is not None
             and len(_buf_params) == len(self.rollout_buffer.rewards)
         )
         has_param_targets = (
-            _buf_targets is not None
+            self.enable_coords
+            and _buf_targets is not None
             and len(_buf_targets) == len(self.rollout_buffer.rewards)
         )
         if has_params:
@@ -853,19 +829,71 @@ class StarAgent(Scaffold):
                 lstm_out = lstm_out.squeeze(0)
 
                 mb_act    = actions[sl]
+                mb_type   = action_types[sl]
+                mb_local  = action_locals[sl]
                 mb_oldlp  = old_log_probs[sl]
                 mb_adv    = advantages[sl]
                 mb_ret    = returns_norm[sl]
 
                 with autocast(device_type="cuda" if self.use_amp else "cpu", enabled=self.use_amp):
                     mlp_out = self.mlp(lstm_out)
-                    logits  = self.action_head.linear(mlp_out)
-                    mb_action_mask = _maybe_to_device(action_masks_buf[sl], dtype=torch.bool)
-                    logits = logits.masked_fill(~mb_action_mask, torch.finfo(logits.dtype).min)  # match choose_action fill
-                    dist    = torch.distributions.Categorical(logits=logits)
+                    type_logits, action_logits_list = self.factorized_action_head(mlp_out)
 
-                    log_probs_new = dist.log_prob(mb_act)
-                    entropies     = dist.entropy()
+                    mb_action_mask = _maybe_to_device(action_masks_buf[sl], dtype=torch.bool)
+                    per_type_masks = []
+                    type_valid = []
+                    for type_id in range(len(ACTION_TYPE_NAMES)):
+                        type_actions = ACTIONS_BY_TYPE[type_id]
+                        mask_local = mb_action_mask[:, type_actions]
+                        per_type_masks.append(mask_local)
+                        type_valid.append(mask_local.any(dim=1))
+                    type_valid = torch.stack(type_valid, dim=1)
+                    no_type_valid = ~type_valid.any(dim=1)
+                    if no_type_valid.any():
+                        type_valid = type_valid.clone()
+                        type_valid[no_type_valid, 0] = True
+                    type_valid = type_valid | F.one_hot(
+                        mb_type,
+                        num_classes=len(ACTION_TYPE_NAMES),
+                    ).to(dtype=torch.bool)
+
+                    type_logits_min = torch.finfo(type_logits.dtype).min
+                    type_logits = torch.nan_to_num(
+                        type_logits,
+                        nan=type_logits_min,
+                        posinf=type_logits_min,
+                        neginf=type_logits_min,
+                    )
+                    type_logits = type_logits.masked_fill(~type_valid, type_logits_min)
+                    type_dist = torch.distributions.Categorical(logits=type_logits)
+                    type_log_probs = type_dist.log_prob(mb_type)
+                    type_entropy = type_dist.entropy()
+
+                    action_log_prob = type_log_probs.new_zeros(mb_type.shape)
+                    action_entropy = type_entropy.new_zeros(mb_type.shape)
+                    for type_id, action_logits in enumerate(action_logits_list):
+                        idx = (mb_type == type_id).nonzero(as_tuple=False).squeeze(-1)
+                        if idx.numel() == 0:
+                            continue
+                        action_logits_min = torch.finfo(action_logits.dtype).min
+                        action_logits = torch.nan_to_num(
+                            action_logits[idx],
+                            nan=action_logits_min,
+                            posinf=action_logits_min,
+                            neginf=action_logits_min,
+                        )
+                        mask_local = per_type_masks[type_id][idx]
+                        no_action_valid = ~mask_local.any(dim=1)
+                        if no_action_valid.any():
+                            mask_local = mask_local.clone()
+                            mask_local[no_action_valid, 0] = True
+                        action_logits = action_logits.masked_fill(~mask_local, action_logits_min)
+                        action_dist = torch.distributions.Categorical(logits=action_logits)
+                        action_log_prob[idx] = action_dist.log_prob(mb_local[idx])
+                        action_entropy[idx] = action_dist.entropy()
+
+                    log_probs_new = type_log_probs + action_log_prob
+                    entropies = type_entropy + action_entropy
                     if self.use_critic:
                         new_values = self.critic(lstm_out).squeeze(-1)
                     else:
@@ -1025,9 +1053,13 @@ class StarAgent(Scaffold):
         self.rollout_buffer.action_params   = []
         self.rollout_buffer.param_log_probs = []
         self.rollout_buffer.param_targets   = []
+        self.rollout_buffer.action_types = []
+        self.rollout_buffer.action_locals = []
 
     async def on_start(self):
         self.client.game_step = 4
+        self._ent_coef_adaptive = self._ent_coef_base
+        self.entropy_target = self._entropy_target_base
         self._prev_metrics = self._collect_metrics()
         self._prev_minerals = self.minerals
         self._prev_time = self.time
@@ -1048,8 +1080,11 @@ class StarAgent(Scaffold):
             self.rollout_buffer.param_log_probs = []
         if not hasattr(self.rollout_buffer, 'param_targets'):
             self.rollout_buffer.param_targets = []
+        if not hasattr(self.rollout_buffer, 'action_types'):
+            self.rollout_buffer.action_types = []
+        if not hasattr(self.rollout_buffer, 'action_locals'):
+            self.rollout_buffer.action_locals = []
         
-    @profile
     async def on_step(self, iteration):
         image, resources, entities = self.get_observation()
         entities_np = np.asarray(entities, dtype=np.float32)
@@ -1079,6 +1114,9 @@ class StarAgent(Scaffold):
 
         prev_lstm_state = self.lstm_state
         action_mask = await self.get_action_mask()
+        if not action_mask.any().item():
+            action_mask = action_mask.clone()
+            action_mask[0] = True
         action, log_prob, value, action_params, param_log_prob = self.choose_action(
             image,
             resources,
@@ -1111,29 +1149,48 @@ class StarAgent(Scaffold):
                 lstm_state=prev_lstm_state,
                 action_mask=action_mask,
             )
-            # Append action parameters (not part of base RolloutBuffer API)
-            if not hasattr(self.rollout_buffer, 'action_params'):
-                self.rollout_buffer.action_params   = []
-                self.rollout_buffer.param_log_probs = []
-            if not hasattr(self.rollout_buffer, 'param_targets'):
-                self.rollout_buffer.param_targets = []
-            self.rollout_buffer.action_params.append(action_params.detach())
-            self.rollout_buffer.param_log_probs.append(param_log_prob.detach())
-            self.rollout_buffer.param_targets.append(self._compute_param_targets(action.item()).to(self.rollout_buffer.device))
+            if not hasattr(self.rollout_buffer, 'action_types'):
+                self.rollout_buffer.action_types = []
+            if not hasattr(self.rollout_buffer, 'action_locals'):
+                self.rollout_buffer.action_locals = []
+            action_idx = int(action.item())
+            self.rollout_buffer.action_types.append(
+                torch.as_tensor(
+                    ACTION_TYPE_FOR_ACTION[action_idx],
+                    dtype=torch.long,
+                    device=self.rollout_buffer.device,
+                )
+            )
+            self.rollout_buffer.action_locals.append(
+                torch.as_tensor(
+                    ACTION_LOCAL_INDEX[action_idx],
+                    dtype=torch.long,
+                    device=self.rollout_buffer.device,
+                )
+            )
+            if self.enable_coords:
+                # Append action parameters (not part of base RolloutBuffer API)
+                if not hasattr(self.rollout_buffer, 'action_params'):
+                    self.rollout_buffer.action_params   = []
+                    self.rollout_buffer.param_log_probs = []
+                if not hasattr(self.rollout_buffer, 'param_targets'):
+                    self.rollout_buffer.param_targets = []
+                self.rollout_buffer.action_params.append(action_params.detach())
+                self.rollout_buffer.param_log_probs.append(param_log_prob.detach())
+                self.rollout_buffer.param_targets.append(self._compute_param_targets(action.item()).to(self.rollout_buffer.device))
 
             if len(self.rollout_buffer.rewards) >= self.rollout_size:
                 self._pending_update = True
             
     async def on_end(self, result):
-        # FIX: terminal rewards scaled from ±50/−25 to ±5/−2.5 to match dense reward
-        # magnitudes (~0.05–1.0 per step). The old scale caused the value function to
-        # ignore all shaped rewards and only predict win/loss, collapsing explained_var.
+        # Keep terminal rewards in the same ballpark as dense shaping so the
+        # critic can fit returns instead of only win/loss.
         if result == Result.Victory:
-            final_reward = 50.0
+            final_reward = 5.0
         elif result == Result.Defeat:
-            final_reward = -50.0
+            final_reward = -5.0
         else:
-            final_reward = -10.0
+            final_reward = -2.5
 
         if self.train_mode and len(self.rollout_buffer.rewards) > 0:
             self.rollout_buffer.rewards[-1] += final_reward

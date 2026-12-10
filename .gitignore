@@ -11,3 +11,4 @@ charts/
 elo_ratings.json
 mlruns/
 hannibal.zip
+training_state.json

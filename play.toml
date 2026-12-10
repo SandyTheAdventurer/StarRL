@@ -1,0 +1,20 @@
+# Settings for main.py: play a trained checkpoint against an opponent.
+
+checkpoint = "checkpoints/hannibal_v53.pt"
+map = "CeruleanFallLE"
+episodes = 1
+time_limit_minutes = 30
+realtime = false
+render = true
+compile_model = true   # torch.compile: faster games, slower startup
+
+[opponent]
+# "computer" for the built-in AI, or a scripted bot from self_play.SCRIPTED_BOTS:
+# Hydralisk, BroodlordBot, ZergRushBot, CannonRushBot, ThreebaseVoidrayBot,
+# WarpGateBot, CyclonePush, MassReaperBot, BCRushBot, ProxyRaxBot
+type = "computer"
+# Built-in AI only. race: Terran, Zerg, Protoss, Random
+race = "Random"
+# VeryEasy, Easy, Medium, MediumHard, Hard, Harder, VeryHard,
+# CheatVision, CheatMoney, CheatInsane
+difficulty = "Easy"
