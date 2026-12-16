@@ -19,7 +19,7 @@ from sc2.unit import Unit
 from sc2.units import Units
 
 # ---------------------------------------------------------------------------
-# ACTION SPACE  (40 actions total)
+# ACTION SPACE  (47 actions; architecture 3 gave every unit its own action)
 #
 # Design principles vs original:
 #   1. NO redundant overlaps – economy management, worker assignment, and
@@ -67,10 +67,10 @@ from sc2.units import Units
 #  --- UNIT PRODUCTION ---
 # 23  train_zergling          (mass zerglings from larva)
 # 24  train_roach
-# 25  train_t2_air            (mutalisk > corruptor based on availability)
+# 25  train_mutalisk
 # 26  train_hydralisk
 # 27  train_lurker            (morphs hydras → lurkers)
-# 28  train_t3_army           (ultralisk > brood lord > infestor in priority order)
+# 28  train_ultralisk
 #  --- UPGRADES (bundled per building) ---
 # 29  research_pool_upgrades  (ling speed)
 # 30  research_warren_upgrades (roach speed, then burrow)
@@ -86,6 +86,15 @@ from sc2.units import Units
 # 38  build_overseer          (morph idle overlord → overseer for detection)
 #  --- T1 UNIT (appended for stability) ---
 # 39  train_baneling          (morph zerglings → banelings)
+# 40  retreat_to_location
+#  --- ONE ACTION PER UNIT (architecture 3) ---
+# 41  train_corruptor
+# 42  train_brood_lord        (morphs corruptors → brood lords)
+# 43  train_infestor
+# 44  train_ravager           (morphs roaches → ravagers)
+# 45  train_swarm_host
+# 46  train_viper
+# Spells are scripted, like the rest of the micro: see Scaffold.cast_spells.
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
@@ -138,10 +147,10 @@ ACTION_IDS = {
     "build_ultralisk_cavern": 22,
     "train_zergling": 23,
     "train_roach": 24,
-    "train_t2_air": 25,
-    "train_anti_air": 26,
+    "train_mutalisk": 25,
+    "train_hydralisk": 26,
     "train_lurker": 27,
-    "train_t3_army": 28,
+    "train_ultralisk": 28,
     "research_pool_upgrades": 29,
     "research_warren_upgrades": 30,
     "research_evo_upgrades": 31,
@@ -154,6 +163,12 @@ ACTION_IDS = {
     "build_overseer": 38,
     "train_baneling": 39,
     "retreat_to_location": 40,
+    "train_corruptor": 41,
+    "train_brood_lord": 42,
+    "train_infestor": 43,
+    "train_ravager": 44,
+    "train_swarm_host": 45,
+    "train_viper": 46,
 }
 
 ACTION_NAMES = {idx: name for name, idx in ACTION_IDS.items()}
@@ -188,12 +203,18 @@ ACTIONS_BY_TYPE = {
     ACTION_TYPE_IDS["production"]: [
         23,  # train_zergling
         24,  # train_roach
-        25,  # train_t2_air
-        26,  # train_anti_air (hydralisk)
+        25,  # train_mutalisk
+        26,  # train_hydralisk
         27,  # train_lurker
-        28,  # train_t3_army
+        28,  # train_ultralisk
         38,  # build_overseer
         39,  # train_baneling
+        41,  # train_corruptor
+        42,  # train_brood_lord
+        43,  # train_infestor
+        44,  # train_ravager
+        45,  # train_swarm_host
+        46,  # train_viper
     ],
     ACTION_TYPE_IDS["combat"]: [
         34,  # attack_push
@@ -246,10 +267,16 @@ ACTION_PARAM_RANGES = {
     # unit production
     23: (1, 6),   # train_zergling: n 1-6
     24: (1, 5),   # train_roach: n 1-5
-    25: (1, 4),   # train_t2_air: n 1-4
-    26: (1, 5),   # train_anti_air (hydralisk): n 1-5
+    25: (1, 4),   # train_mutalisk: n 1-4
+    26: (1, 5),   # train_hydralisk: n 1-5
     27: (1, 3),   # train_lurker: n 1-3
-    28: (1, 3),   # train_t3_army: n 1-3
+    28: (1, 3),   # train_ultralisk: n 1-3
+    41: (1, 4),   # train_corruptor: n 1-4
+    42: (1, 3),   # train_brood_lord: n 1-3
+    43: (1, 3),   # train_infestor: n 1-3
+    44: (1, 4),   # train_ravager: n 1-4
+    45: (1, 3),   # train_swarm_host: n 1-3
+    46: (1, 2),   # train_viper: n 1-2
     39: (1, 4),   # train_baneling: n 1-4``
     # military – param[1] = aggression controls force-commitment threshold
     34: (1, 1),   # attack_push: aggression only
@@ -290,6 +317,9 @@ N_SPATIAL_CHANNELS = 8
 SPATIAL_SIZE = 64
 N_RESOURCE_FEATURES = 16
 INCOME_EMA_SECONDS = 10.0
+# The observation's game clock reaches 1 at AI Arena's game length: its arena client ends
+# a game as a tie after 60486 game loops, 45 minutes.
+GAME_TIME_NORM = 45 * 60.0
 INCOME_NORM = 50.0          # minerals per game second; about three saturated bases
 
 # Caps of the reward potential's terms (Scaffold._potential_terms): a term grows to 1 at
@@ -300,6 +330,24 @@ TOWNHALL_CAP = 4.0
 ARMY_SUPPLY_CAP = 120.0
 TECH_CAP = 6.0              # groups of _TECH_GROUPS
 THREAT_CAP = 30.0           # enemy units near our townhalls
+# Spells (Scaffold.cast_spells): energy costs, ranges and radii from the game, and the
+# cooldowns this code keeps itself, in game seconds.
+BILE_RANGE = 9.0
+BILE_COOLDOWN = 7.0
+FUNGAL_ENERGY = 75
+FUNGAL_RANGE = 10.0
+FUNGAL_RADIUS = 2.25
+LOCUST_REACH = 25.0             # locusts walk to their target and live 18 s
+LOCUST_COOLDOWN = 43.0
+PARASITIC_BOMB_ENERGY = 125
+PARASITIC_BOMB_RANGE = 8.0
+PARASITIC_BOMB_RADIUS = 3.0
+BLINDING_CLOUD_ENERGY = 100
+BLINDING_CLOUD_RANGE = 11.0
+BLINDING_CLOUD_RADIUS = 2.0
+CONSUME_BELOW_ENERGY = 50       # Consume gives 50 energy for 200 of a structure's life
+CONSUME_MIN_HEALTH = 400
+CONSUME_COOLDOWN = 15.0
 TRADE_SCALE = 2000.0        # resources; the trade term is tanh(balance / TRADE_SCALE)
 
 # Tech buildings of the reward's tech term: each group counts once, whatever the build
@@ -415,7 +463,7 @@ class Scaffold(BotAI):
             N_RESOURCE_FEATURES,
             (self.max_entities, N_ENTITY_FEATURES),
         )
-        self.total_actions = 41
+        self.total_actions = len(ACTION_IDS)
         self.unit_command_uses_self_do = True
 
         # Weights of the shaped reward (_shaped_reward): of the potential's terms, which
@@ -437,6 +485,7 @@ class Scaffold(BotAI):
             self._reward_weights.update({key: float(w) for key, w in reward_weights.items()})
         # The discount the shaped reward assumes; StarAgent sets its own PPO gamma.
         self.gamma = 1.0
+        self._spell_ready_at: dict[int, float] = {}   # see cast_spells
         self._log_level = log_level
         self._min_attack_supply = float(min_attack_supply)
         self._min_attack_units = int(min_attack_units)
@@ -445,7 +494,7 @@ class Scaffold(BotAI):
             UnitTypeId.ZERGLING, UnitTypeId.BANELING, UnitTypeId.HYDRALISK,
             UnitTypeId.MUTALISK, UnitTypeId.ROACH, UnitTypeId.CORRUPTOR,
             UnitTypeId.BROODLORD, UnitTypeId.ULTRALISK, UnitTypeId.INFESTOR,
-            UnitTypeId.LURKERMP,
+            UnitTypeId.LURKERMP, UnitTypeId.RAVAGER, UnitTypeId.SWARMHOSTMP, UnitTypeId.VIPER,
         ]
         self.worker_types = [UnitTypeId.DRONE, UnitTypeId.PROBE, UnitTypeId.SCV]
         self.structure_types = [
@@ -468,6 +517,7 @@ class Scaffold(BotAI):
             "enemy_structures_destroyed_value": 0.0,
             "units_lost_value": 0.0,
             "structures_lost_value": 0.0,
+            "spells_cast": 0,
         }
         self._reset_performance_accumulator()
         self._prev_metrics = None
@@ -530,7 +580,7 @@ class Scaffold(BotAI):
                 min(self.minerals / 1500.0, 1.0),
                 self.supply_used / 200.0,
                 self.supply_cap / 200.0,
-                min(self.time / 1800.0, 1.0),
+                min(self.time / GAME_TIME_NORM, 1.0),
                 self.units(UnitTypeId.DRONE).amount / 50.0,
                 self.units.of_type(set(self.army_units)).amount / 100.0,
                 min(self.larva.amount / 20.0, 1.0),
@@ -753,10 +803,10 @@ class Scaffold(BotAI):
         # ── UNIT PRODUCTION ──────────────────────────────────────────────────
         if action_idx == 23:  return await self.train_zergling(n=qty(1, 6))
         if action_idx == 24:  return await self.train_roach(n=qty(1, 5))
-        if action_idx == 25:  return await self.train_t2_air(n=qty(1, 4))
-        if action_idx == 26:  return await self.train_anti_air(n=qty(1, 5))
+        if action_idx == 25:  return await self.train_mutalisk(n=qty(1, 4))
+        if action_idx == 26:  return await self.train_hydralisk(n=qty(1, 5))
         if action_idx == 27:  return await self.train_lurker(n=qty(1, 3))
-        if action_idx == 28:  return await self.train_t3_army(n=qty(1, 3))
+        if action_idx == 28:  return await self.train_ultralisk(n=qty(1, 3))
         # ── UPGRADES ─────────────────────────────────────────────────────────
         if action_idx == 29:  return await self.research_pool_upgrades()
         if action_idx == 30:  return await self.research_warren_upgrades()
@@ -792,6 +842,12 @@ class Scaffold(BotAI):
         if action_idx == 40:
             retreat_to = _get_position_from_params(p2, p3)
             return await self.attack_move(aggression=p1, retreat_to=retreat_to) if retreat_to else False
+        if action_idx == 41:  return await self.train_corruptor(n=qty(1, 4))
+        if action_idx == 42:  return await self.train_brood_lord(n=qty(1, 3))
+        if action_idx == 43:  return await self.train_infestor(n=qty(1, 3))
+        if action_idx == 44:  return await self.train_ravager(n=qty(1, 4))
+        if action_idx == 45:  return await self.train_swarm_host(n=qty(1, 3))
+        if action_idx == 46:  return await self.train_viper(n=qty(1, 2))
         return False
 
     # =========================================================================
@@ -1020,11 +1076,10 @@ class Scaffold(BotAI):
         if not has_roach_warren_r or not has_larva:
             mask[24] = False
 
-        # ── 25: train_t2_air (mutalisk or corruptor) ─────────────────────────
-        can_muta = has_spire_r and has_larva
-        can_corr = has_spire_r and has_larva
-        if not (can_muta or can_corr):
+        # ── 25: train_mutalisk / 41: train_corruptor ─────────────────────────
+        if not has_spire_r or not has_larva:
             mask[25] = False
+            mask[41] = False
 
         # ── 26: train_hydralisk ──────────────────────────────────────────────
         if not has_hydra_den_r or not has_larva:
@@ -1034,12 +1089,30 @@ class Scaffold(BotAI):
         if not has_lurker_den_r or not has_hydra or not self.can_afford(UnitTypeId.LURKERMP):
             mask[27] = False
 
-        # ── 28: train_t3_army (ultra/broodlord/infestor) ─────────────────────
-        can_ultra  = has_ultralisk_cavern_r and has_larva
-        can_bl     = has_greater_spire_r and has_corruptor
-        can_infest = has_infestation_pit_r and has_larva
-        if not (can_ultra or can_bl or can_infest):
+        # ── 28: train_ultralisk ──────────────────────────────────────────────
+        if not has_ultralisk_cavern_r or not has_larva:
             mask[28] = False
+
+        # ── 42: train_brood_lord (morphs a corruptor) ────────────────────────
+        if not has_greater_spire_r or not has_corruptor or not self.can_afford(UnitTypeId.BROODLORD):
+            mask[42] = False
+
+        # ── 43: train_infestor / 45: train_swarm_host ────────────────────────
+        if not has_infestation_pit_r or not has_larva:
+            mask[43] = False
+            mask[45] = False
+
+        # ── 44: train_ravager (morphs a roach) ───────────────────────────────
+        if (
+            not has_roach_warren_r
+            or not self.units(UnitTypeId.ROACH).ready.exists
+            or not self.can_afford(UnitTypeId.RAVAGER)
+        ):
+            mask[44] = False
+
+        # ── 46: train_viper ──────────────────────────────────────────────────
+        if not has_hive or not has_larva:
+            mask[46] = False
 
         # ── 29: research_pool_upgrades ───────────────────────────────────────
         can_ling_speed = (
@@ -1576,43 +1649,60 @@ class Scaffold(BotAI):
             issued = True
         return issued
 
-    async def train_t2_air(self, n: int = 2) -> bool:
-        """Train mutalisks; fall back to corruptors only if mutalisk not affordable
-        but spire is available (rare edge case - corruptor costs MORE).
-        """
-        if not self.structures(UnitTypeId.SPIRE).ready:
-            return False
-        issued = False
-        enemy_has_air = self.enemy_units.filter(lambda u: u.is_flying).exists
-        for _ in range(max(1, n)):
-            larva = self._available_larva()
-            if not larva or self.supply_left < 2:
-                break
-            if enemy_has_air and self.can_afford(UnitTypeId.CORRUPTOR):
-                self.do(larva.random.train(UnitTypeId.CORRUPTOR))
-                issued = True
-            elif self.can_afford(UnitTypeId.MUTALISK):
-                self.do(larva.random.train(UnitTypeId.MUTALISK))
-                issued = True
-            elif self.can_afford(UnitTypeId.CORRUPTOR):
-                self.do(larva.random.train(UnitTypeId.CORRUPTOR))
-                issued = True
-            else:
-                break
-        return issued
-
-    async def train_anti_air(self, n: int = 3) -> bool:
-        """Train hydralisks."""
-        if not self.structures(UnitTypeId.HYDRALISKDEN).ready:
+    def _train_from_larva(self, unit: UnitTypeId, requires: UnitTypeId, n: int, supply: float) -> bool:
+        """Train up to n of unit from larva, if a ready `requires` structure exists."""
+        if not self.structures(requires).ready:
             return False
         issued = False
         for _ in range(max(1, n)):
             larva = self._available_larva()
-            if not larva or not self.can_afford(UnitTypeId.HYDRALISK) or self.supply_left < 2:
+            if not larva or not self.can_afford(unit) or self.supply_left < supply:
                 break
-            self.do(larva.random.train(UnitTypeId.HYDRALISK))
+            self.do(larva.random.train(unit))
             issued = True
         return issued
+
+    def _morph_units(self, source: UnitTypeId, unit: UnitTypeId, requires: UnitTypeId, n: int) -> bool:
+        """Morph up to n ready `source` units into unit, if a ready `requires` structure exists."""
+        if not self.structures(requires).ready:
+            return False
+        issued = False
+        for _ in range(max(1, n)):
+            sources = self.units(source).ready.filter(lambda u: u.tag not in self.unit_tags_received_action)
+            if not sources or not self.can_afford(unit):
+                break
+            self.do(sources.random.train(unit))
+            issued = True
+        return issued
+
+    async def train_mutalisk(self, n: int = 2) -> bool:
+        return self._train_from_larva(UnitTypeId.MUTALISK, UnitTypeId.SPIRE, n, supply=2)
+
+    async def train_corruptor(self, n: int = 2) -> bool:
+        return self._train_from_larva(UnitTypeId.CORRUPTOR, UnitTypeId.SPIRE, n, supply=2)
+
+    async def train_hydralisk(self, n: int = 3) -> bool:
+        return self._train_from_larva(UnitTypeId.HYDRALISK, UnitTypeId.HYDRALISKDEN, n, supply=2)
+
+    async def train_ultralisk(self, n: int = 1) -> bool:
+        return self._train_from_larva(UnitTypeId.ULTRALISK, UnitTypeId.ULTRALISKCAVERN, n, supply=6)
+
+    async def train_infestor(self, n: int = 1) -> bool:
+        return self._train_from_larva(UnitTypeId.INFESTOR, UnitTypeId.INFESTATIONPIT, n, supply=2)
+
+    async def train_swarm_host(self, n: int = 1) -> bool:
+        return self._train_from_larva(UnitTypeId.SWARMHOSTMP, UnitTypeId.INFESTATIONPIT, n, supply=3)
+
+    async def train_viper(self, n: int = 1) -> bool:
+        return self._train_from_larva(UnitTypeId.VIPER, UnitTypeId.HIVE, n, supply=3)
+
+    async def train_brood_lord(self, n: int = 1) -> bool:
+        """Morph corruptors into brood lords."""
+        return self._morph_units(UnitTypeId.CORRUPTOR, UnitTypeId.BROODLORD, UnitTypeId.GREATERSPIRE, n)
+
+    async def train_ravager(self, n: int = 2) -> bool:
+        """Morph roaches into ravagers."""
+        return self._morph_units(UnitTypeId.ROACH, UnitTypeId.RAVAGER, UnitTypeId.ROACHWARREN, n)
 
     async def train_lurker(self, n: int = 2) -> bool:
         """Morph hydralisk → lurker."""
@@ -1625,35 +1715,6 @@ class Scaffold(BotAI):
                 break
             self.do(hydras.random.train(UnitTypeId.LURKERMP))
             issued = True
-        return issued
-
-    async def train_t3_army(self, n: int = 2) -> bool:
-        """Train the best available T3 unit: ultralisk > brood lord > infestor."""
-        issued = False
-        for _ in range(max(1, n)):
-            if (
-                self.structures(UnitTypeId.ULTRALISKCAVERN).ready
-                and self.larva and self.can_afford(UnitTypeId.ULTRALISK)
-                and self.supply_left >= 6
-            ):
-                self.do(self.larva.random.train(UnitTypeId.ULTRALISK))
-                issued = True
-            elif (
-                self.structures(UnitTypeId.GREATERSPIRE).ready
-                and self.units(UnitTypeId.CORRUPTOR).ready
-                and self.can_afford(UnitTypeId.BROODLORD)
-            ):
-                self.do(self.units(UnitTypeId.CORRUPTOR).ready.random.train(UnitTypeId.BROODLORD))
-                issued = True
-            elif (
-                self.structures(UnitTypeId.INFESTATIONPIT).ready
-                and self.larva and self.can_afford(UnitTypeId.INFESTOR)
-                and self.supply_left >= 2
-            ):
-                self.do(self.larva.random.train(UnitTypeId.INFESTOR))
-                issued = True
-            else:
-                break
         return issued
 
     # =========================================================================
@@ -1978,6 +2039,96 @@ class Scaffold(BotAI):
         self.do(scouts.random.move(target))
         return True
 
+    # =========================================================================
+    # SPELLS — scripted, like the rest of the micro
+    # =========================================================================
+
+    async def cast_spells(self) -> int:
+        """Cast the spells of the units whose worth is in them. Runs every step,
+        whatever the action; returns how many casts it ordered.
+
+        - Ravager: Corrosive Bile at the closest enemy in range, every 7 s.
+        - Infestor: Fungal Growth where it hits the most enemies, 3 at least.
+        - Swarm Host: Spawn Locusts at the closest enemy within 25, every 43 s.
+        - Viper: Parasitic Bomb on clumped air units, else Blinding Cloud on clumped
+          ground units, else Consume one of our structures to refill its energy when
+          no enemy is near.
+        """
+        now = self.time
+        ready = lambda unit: self._spell_ready_at.get(unit.tag, 0.0) <= now
+        casts = 0
+
+        def cast(unit: Unit, ability: AbilityId, target, cooldown: float):
+            nonlocal casts
+            self.do(unit(ability, target))
+            self._spell_ready_at[unit.tag] = now + cooldown
+            casts += 1
+
+        enemies = self.enemy_units.filter(lambda u: not u.is_hallucination)
+        ground = enemies.filter(lambda u: not u.is_flying)
+        air = enemies.filter(lambda u: u.is_flying)
+
+        def best_clump(units: Units, near: Unit, reach: float, radius: float):
+            """(unit, how many units within radius of it) for the unit within reach
+            of near that has the most units around it."""
+            best, count = None, 0
+            for candidate in units.closer_than(reach, near):
+                around = units.closer_than(radius, candidate).amount
+                if around > count:
+                    best, count = candidate, around
+            return best, count
+
+        for ravager in self.units(UnitTypeId.RAVAGER).ready:
+            targets = (ground | self.enemy_structures).closer_than(BILE_RANGE, ravager)
+            if targets and ready(ravager):
+                cast(ravager, AbilityId.EFFECT_CORROSIVEBILE, targets.closest_to(ravager).position, BILE_COOLDOWN)
+
+        # Where each area spell went this step, so that two casters don't stack the same
+        # spell on one spot. Different spells on one clump are fine.
+        hit: dict[AbilityId, list[Point2]] = {}
+
+        def fresh(spell: AbilityId, target: Unit, radius: float) -> bool:
+            spots = hit.setdefault(spell, [])
+            if any(target.distance_to(p) <= radius for p in spots):
+                return False
+            spots.append(target.position)
+            return True
+
+        for infestor in self.units(UnitTypeId.INFESTOR).ready:
+            if infestor.energy < FUNGAL_ENERGY or not ready(infestor):
+                continue
+            target, count = best_clump(enemies, infestor, FUNGAL_RANGE, FUNGAL_RADIUS)
+            if target is not None and count >= 3 and fresh(AbilityId.FUNGALGROWTH_FUNGALGROWTH, target, FUNGAL_RADIUS):
+                cast(infestor, AbilityId.FUNGALGROWTH_FUNGALGROWTH, target.position, 1.0)
+
+        for host in self.units(UnitTypeId.SWARMHOSTMP).ready:
+            targets = (enemies | self.enemy_structures).closer_than(LOCUST_REACH, host)
+            if targets and ready(host):
+                cast(host, AbilityId.EFFECT_SPAWNLOCUSTS, targets.closest_to(host).position, LOCUST_COOLDOWN)
+
+        for viper in self.units(UnitTypeId.VIPER).ready:
+            if not ready(viper):
+                continue
+            if viper.energy >= PARASITIC_BOMB_ENERGY:
+                target, count = best_clump(air, viper, PARASITIC_BOMB_RANGE, PARASITIC_BOMB_RADIUS)
+                spell = AbilityId.PARASITICBOMB_PARASITICBOMB
+                if target is not None and count >= 3 and fresh(spell, target, PARASITIC_BOMB_RADIUS):
+                    cast(viper, AbilityId.PARASITICBOMB_PARASITICBOMB, target, 1.0)
+                    continue
+            if viper.energy >= BLINDING_CLOUD_ENERGY:
+                target, count = best_clump(ground, viper, BLINDING_CLOUD_RANGE, BLINDING_CLOUD_RADIUS)
+                spell = AbilityId.BLINDINGCLOUD_BLINDINGCLOUD
+                if target is not None and count >= 4 and fresh(spell, target, BLINDING_CLOUD_RADIUS):
+                    cast(viper, AbilityId.BLINDINGCLOUD_BLINDINGCLOUD, target.position, 1.0)
+                    continue
+            if viper.energy < CONSUME_BELOW_ENERGY and not enemies.closer_than(15, viper):
+                food = self.structures.ready.filter(lambda b: b.health >= CONSUME_MIN_HEALTH)
+                if food:
+                    cast(viper, AbilityId.VIPERCONSUMESTRUCTURE_VIPERCONSUME, food.closest_to(viper), CONSUME_COOLDOWN)
+
+        self._cumulative_stats["spells_cast"] += casts
+        return casts
+
     async def build_overseer(self) -> bool:
         if not self.can_afford(UnitTypeId.OVERSEER):
             return False
@@ -2292,12 +2443,13 @@ class Scaffold(BotAI):
         self._perf_steps += 1
 
     def reset_cumulative_stats(self):
+        self._spell_ready_at = {}
         self._cumulative_stats = {
             "workers_created": 0, "army_units_created": 0, "structures_built": 0,
             "enemy_units_killed": 0, "enemy_structures_destroyed": 0,
             "units_lost": 0, "structures_lost": 0,
             "enemy_units_killed_value": 0.0, "enemy_structures_destroyed_value": 0.0,
-            "units_lost_value": 0.0, "structures_lost_value": 0.0,
+            "units_lost_value": 0.0, "structures_lost_value": 0.0, "spells_cast": 0,
         }
         self._reset_performance_accumulator()
         self._prev_metrics            = None

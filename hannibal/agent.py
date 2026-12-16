@@ -48,7 +48,7 @@ from hannibal.scaffold import (
 
 # Bump when the network's shape or inputs change. Checkpoints from another
 # architecture cannot be loaded; train.py keeps each architecture's runs apart.
-ARCH_VERSION = 2
+ARCH_VERSION = 3   # 3: one action per unit (47 actions), the clock scaled to 45 minutes
 
 # Continuous params the policy outputs: quantity and aggression. The attack/retreat
 # position (execution params 2-3) comes from the target pointer instead.
@@ -1202,6 +1202,7 @@ class StarAgent(Scaffold):
         success = await self._execute_action(
             action_idx, action_params=self._execution_params(action_params, entities, target)
         )
+        await self.cast_spells()
         self._last_action = (action_idx, success)
         self._episode_reward_count += 1
 

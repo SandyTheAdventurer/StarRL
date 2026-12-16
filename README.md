@@ -13,12 +13,13 @@ supply features, and up to 144 entity tokens: its own units and structures, and 
 enemy's that it can see.
 
 **The network.** A CNN encodes the map, a transformer the entities and an MLP the
-resources, and an LSTM carries memory from step to step. The policy picks one of 41
+resources, and an LSTM carries memory from step to step. The policy picks one of 47
 actions in two stages, first a type (macro, production, combat, tech) and then the
 action. It also points at a target entity for attacks and retreats, and sets two
 continuous parameters: how many units to commit, and how aggressively. A mask rules out
 actions that can't be taken. Scaffold (`hannibal/scaffold.py`) turns each choice into
-game commands.
+game commands, and casts the spells of ravagers, infestors, swarm hosts and vipers
+itself.
 
 **Training.** One round is one game. `train.py` asks the curriculum for an opponent and
 plays the game, updating the network with PPO every 2048 steps and when the game ends.
@@ -85,12 +86,12 @@ python train.py
 and logging. Each game takes about 1 GB of RAM per SC2 process (two against a bot, one
 against the built-in AI), on top of about 3 GB for `train.py`. Press Ctrl+C to stop: the
 games in progress finish, then a checkpoint and the training state are saved, and the
-next run resumes from them. A second Ctrl+C ends the games at once. Output for model architecture 2:
+next run resumes from them. A second Ctrl+C ends the games at once. Output for model architecture 3:
 
-- `checkpoints/arch2/hannibal_v<N>.pt`: snapshots, which are also the self-play pool
-- `training_state_arch2.json`: the round, curriculum progress, recent results and the
+- `checkpoints/arch3/hannibal_v<N>.pt`: snapshots, which are also the self-play pool
+- `training_state_arch3.json`: the round, curriculum progress, recent results and the
   alag run, which the next run resumes from
-- `elo_ratings_arch2.json`: Elo ratings of Hannibal and its opponents
+- `elo_ratings_arch3.json`: Elo ratings of Hannibal and its opponents
 - `logs/`: [alag](https://pypi.org/project/alag/) runs with each round's metrics and
   radar chart, promotions, and the snapshots saved. Run `alag` to open the viewer on
   port 6100.

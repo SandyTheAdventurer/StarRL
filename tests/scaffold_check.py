@@ -11,13 +11,37 @@ import sys
 import numpy as np
 from sc2 import maps
 from sc2.data import Difficulty, Race
+from sc2.ids.ability_id import AbilityId
+from sc2.ids.unit_typeid import UnitTypeId
 from sc2.main import run_game
 from sc2.player import Bot, Computer
 
-from hannibal.scaffold import ENTITY_BUDGETS, N_UNIT_TYPES, Scaffold
+from hannibal.scaffold import ACTION_IDS, ENTITY_BUDGETS, N_UNIT_TYPES, Scaffold
 
 # Iterations at which the observation and the reward are checked on the live game.
 OBSERVATION_CHECKS = (0, 100, 300)
+
+
+# The units of architecture 3: (action, unit it makes). Each gets its own check step.
+NEW_UNIT_ACTIONS = (
+    ("train_mutalisk", UnitTypeId.MUTALISK),
+    ("train_corruptor", UnitTypeId.CORRUPTOR),
+    ("train_hydralisk", UnitTypeId.HYDRALISK),
+    ("train_ultralisk", UnitTypeId.ULTRALISK),
+    ("train_infestor", UnitTypeId.INFESTOR),
+    ("train_swarm_host", UnitTypeId.SWARMHOSTMP),
+    ("train_viper", UnitTypeId.VIPER),
+    ("train_brood_lord", UnitTypeId.BROODLORD),
+    ("train_ravager", UnitTypeId.RAVAGER),
+)
+SPELLS = {
+    AbilityId.EFFECT_CORROSIVEBILE, AbilityId.FUNGALGROWTH_FUNGALGROWTH,
+    AbilityId.EFFECT_SPAWNLOCUSTS, AbilityId.PARASITICBOMB_PARASITICBOMB,
+    AbilityId.BLINDINGCLOUD_BLINDINGCLOUD,
+}
+# Spells are checked soon after the spawn, before the enemy clump spreads out.
+SPAWN_AT, ENERGY_AT, SPELLS_AT, UNITS_FROM = 10, 12, 14, 30   # iterations
+ENERGY = 1   # debug_set_unit_value: 1 energy, 2 life, 3 shields
 
 
 class TestAllActionsBot(Scaffold):
@@ -27,16 +51,14 @@ class TestAllActionsBot(Scaffold):
         self._results_ready = False
         self._observation_errors = []
         self._observations_checked = 0
+        self.spells_cast: set[AbilityId] = set()
+        self.unit_results: dict[str, str] = {}   # action -> "ok" or what went wrong
 
     async def on_step(self, iteration: int):
         if iteration in OBSERVATION_CHECKS:
             self._check_observation(iteration)
 
-        if iteration > 0 and self._results_ready:
-            return
-
-        if iteration % 5 != 0:
-            return
+        await self._check_new_units(iteration)
 
         if iteration == 0:
             self._action_results = {}
@@ -55,6 +77,56 @@ class TestAllActionsBot(Scaffold):
                 sys.exit(1)
             else:
                 print("All actions OK")
+
+    async def _check_new_units(self, iteration: int):
+        """Every unit action of architecture 3 and every spell, with debug commands that
+        hand over the tech, the casters and an enemy clump to cast on."""
+        client = self.client
+        start = self.start_location
+        front = start.towards(self.game_info.map_center, 12)
+        enemy = front.towards(self.game_info.map_center, 2)
+        if iteration == SPAWN_AT:
+            await client.debug_all_resources()
+            await client.debug_fast_build()
+            await client.debug_god()   # the casters must live until they cast
+            await client.debug_create_unit([
+                *[[t, 1, start.towards(self.game_info.map_center, -8).offset((6 * (i % 4) - 6, 6 * (i // 4))), 1] for i, t in enumerate(
+                    (UnitTypeId.SPIRE, UnitTypeId.GREATERSPIRE, UnitTypeId.HYDRALISKDEN, UnitTypeId.ULTRALISKCAVERN,
+                     UnitTypeId.INFESTATIONPIT, UnitTypeId.ROACHWARREN, UnitTypeId.HIVE))],
+                [UnitTypeId.OVERLORD, 15, start, 1],
+                [UnitTypeId.ROACH, 2, start, 1],
+                [UnitTypeId.CORRUPTOR, 2, start, 1],
+                [UnitTypeId.RAVAGER, 2, front, 1],
+                [UnitTypeId.INFESTOR, 2, front, 1],
+                [UnitTypeId.SWARMHOSTMP, 1, front, 1],
+                [UnitTypeId.VIPER, 2, front, 1],
+                [UnitTypeId.MARINE, 8, enemy, 2],
+                [UnitTypeId.VIKINGFIGHTER, 4, front, 2],
+            ])
+        elif iteration == ENERGY_AT:
+            casters = self.units.of_type({UnitTypeId.INFESTOR, UnitTypeId.VIPER})
+            await client.debug_set_unit_value(casters, ENERGY, 200)
+        elif iteration == SPELLS_AT:
+            before = len(self.actions)
+            casts = await self.cast_spells()
+            self.spells_cast = {action.ability for action in self.actions[before:]}
+            print(f"cast_spells: {casts} casts, {sorted(a.name for a in self.spells_cast)}")
+            for viper in self.units(UnitTypeId.VIPER):
+                near = self.enemy_units.closer_than(11, viper)
+                print(f"  viper energy {viper.energy:.0f}, enemies within 11: "
+                      f"{near.flying.amount} air, {near.not_flying.amount} ground")
+        elif iteration >= UNITS_FROM and (iteration - UNITS_FROM) % 4 == 0:
+            index = (iteration - UNITS_FROM) // 4
+            if index < len(NEW_UNIT_ACTIONS):
+                name, unit = NEW_UNIT_ACTIONS[index]
+                action = ACTION_IDS[name]
+                legal = bool((await self.get_action_mask())[action])
+                done = await self._execute_action(action)
+                self.unit_results[name] = "ok" if legal and done else (
+                    f"legal={legal}, executed={done}, larva={self.larva.amount}, "
+                    f"supply_left={self.supply_left}, hive={self.structures(UnitTypeId.HIVE).ready.amount}"
+                )
+                print(f"{name} ({unit.name}): {self.unit_results[name]}")
 
     def _check_observation(self, iteration: int):
         """Observation shapes, ranges and token counts, plus a reward step, on real game state."""
@@ -108,6 +180,15 @@ def main():
     if bot._observation_errors:
         print(f"Observation checks failed: {bot._observation_errors}")
         sys.exit(1)
+    missing_spells = SPELLS - bot.spells_cast
+    if missing_spells:
+        print(f"Spells not cast: {sorted(a.name for a in missing_spells)}")
+        sys.exit(1)
+    failed_units = {name: why for name, why in bot.unit_results.items() if why != "ok"}
+    if failed_units or len(bot.unit_results) != len(NEW_UNIT_ACTIONS):
+        print(f"Unit actions failed: {failed_units}; checked {sorted(bot.unit_results)}")
+        sys.exit(1)
+    print(f"New unit actions OK ({len(bot.unit_results)}), spells OK ({len(bot.spells_cast)})")
     if bot._observations_checked == 0:
         print("No observation was checked")
         sys.exit(1)

@@ -146,6 +146,11 @@ def test_staragent_puts_each_reward_on_its_step(monkeypatch):
     monkeypatch.setattr(agent, "get_observation", lambda: make_obs(rng))
     monkeypatch.setattr(agent, "get_action_mask", every_action_legal)
     monkeypatch.setattr(agent, "_execute_action", execute)
+
+    async def no_spells():
+        return 0
+
+    monkeypatch.setattr(agent, "cast_spells", no_spells)
     monkeypatch.setattr(agent, "_collect_metrics", lambda: next(observations))
     monkeypatch.setattr(agent, "_sync_cumulative_score_fallback", lambda: None)
     monkeypatch.setattr(agent, "ppo_update", ppo_update)

@@ -16,7 +16,8 @@
 # Stage settings:
 #   maps                map names from StarCraftII/maps, or "ladder" for every map
 #                       in the Ladder* folders
-#   time_limit_minutes  game time before the game ends in a tie
+#   time_limit_minutes  game time before the game ends in a tie. The last stages use
+#                       AI Arena's: its arena client calls a tie at 45 minutes
 #   shaping_scale       multiplies the dense shaped reward; the win/loss reward
 #                       (+5 win, -5 loss, -2.5 tie) is never scaled
 #   gamma               PPO discount (optional; default 0.999), raised as games get
@@ -58,7 +59,7 @@ memory = 20         # p follows roughly the last `memory` games against that sna
 # `alag` to open the viewer. Resuming from the training state continues the same run;
 # a fresh start makes a new one (alag adds -2, -3... to a taken name).
 group = "hannibal"
-# experiment = "arch2"    # default: arch<ARCH_VERSION>
+# experiment = "arch3"    # default: arch<ARCH_VERSION>
 root = "logs"
 system_metrics = true     # CPU, RAM and GPU use every 10 seconds
 stall_after_minutes = 45  # no round logged for this long marks the run as stalled
@@ -131,7 +132,7 @@ name = "hard"
 # Cheese bots (12 pool, proxy barracks, cannon rush, ...) teach defending; self-play
 # starts with snapshots from the stages above.
 maps = ["ladder"]
-time_limit_minutes = 30
+time_limit_minutes = 45
 shaping_scale = 0.25
 gamma = 0.9997
 ent_coef = 0.015
@@ -148,7 +149,7 @@ name = "league"
 # Last stage, no promotion. Self-play leads; fixed opponents keep it from forgetting
 # how to beat the built-in AI and cheese while it chases its own snapshots.
 maps = ["ladder"]
-time_limit_minutes = 30
+time_limit_minutes = 45
 shaping_scale = 0.1
 gamma = 0.9997
 ent_coef = 0.01
