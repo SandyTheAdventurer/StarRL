@@ -8,7 +8,8 @@ checkpoints/
 runs/
 mlflow.db
 charts/
-elo_ratings.json
+elo_ratings*.json
 mlruns/
 hannibal.zip
-training_state.json
+training_state*.json
+logs/

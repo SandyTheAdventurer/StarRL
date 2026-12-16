@@ -1,4 +1,5 @@
 from sc2.bot_ai import BotAI
+from sc2.data import DisplayType, Race
 from sc2.ids.unit_typeid import UnitTypeId
 from sc2.ids.ability_id import AbilityId
 from sc2.ids.upgrade_id import UpgradeId
@@ -7,6 +8,7 @@ from sc2.unit import Unit
 from sc2.units import Units
 from collections.abc import Iterable
 import sc2
+import math
 import random
 import numpy as np
 import torch
@@ -90,10 +92,12 @@ import torch.nn.functional as F
 #
 # param[0] = "quantity"   – how many units/structures to train/build (scaled per action)
 # param[1] = "aggression" – for military actions: how aggressively to commit
-# param[2] = "target_x"   – for attack_move: target x coordinate (normalized 0-1)
-# param[3] = "target_y"   – for attack_move: target y coordinate (normalized 0-1)
-# param[4] = "retreat_x"  – for attack_move: retreat location x (normalized 0-1)
-# param[5] = "retreat_y"  – for attack_move: retreat location y (normalized 0-1)
+# param[2] = "target_x"   – attack/retreat position x (normalized 0-1), from the target pointer
+# param[3] = "target_y"   – attack/retreat position y (normalized 0-1), from the target pointer
+# param[4] = "retreat_x"  – unused
+# param[5] = "retreat_y"  – unused
+# The policy outputs param[0:2] from a Gaussian head; param[2:4] is the position of
+# the entity the target pointer chose (0, 0 = no target: scripted default).
 #
 # Actions with no parameters still receive the param vector; they ignore it.
 # The mapping below documents which param index is meaningful per action.
@@ -249,6 +253,64 @@ ACTION_PARAM_RANGES = {
     36: (1, 8),   # harass_economy: max_units 1-8
 }
 
+# Actions whose param[2:4] is a map position chosen by the target pointer.
+ATTACK_TARGET_ACTIONS = frozenset({ACTION_IDS["attack_push"]})           # an enemy unit or structure
+RETREAT_TARGET_ACTIONS = frozenset({ACTION_IDS["retreat_to_location"]})  # one of our structures
+
+
+# ---------------------------------------------------------------------------
+# OBSERVATION SPEC
+#
+# spatial:   N_SPATIAL_CHANNELS x SPATIAL_SIZE x SPATIAL_SIZE
+#   0 terrain height, 1 visibility, 2 creep, 3 pathing,
+#   4-7 unit density (log count per cell): own units, enemy units,
+#       own structures, enemy structures
+# resources: N_RESOURCE_FEATURES scalars, roughly in [0, 1] (see get_observation)
+# entities:  MAX_ENTITIES x N_ENTITY_FEATURES, one fixed slot range per group,
+#            unused slots are zero rows (type index 0 = padding):
+#   0 type index (UnitTypeId value + 1)   1 group (ENTITY_GROUP_*)
+#   2 health  3 shield  4 energy  5 x  6 y  7 flying  8 burrowed
+#   9 build progress  10 weapon cooldown  11 snapshot (remembered, not visible)
+#   12 distance to our nearest base
+# ---------------------------------------------------------------------------
+ENTITY_GROUP_OWN_UNIT = 0
+ENTITY_GROUP_ENEMY_UNIT = 1
+ENTITY_GROUP_OWN_STRUCTURE = 2
+ENTITY_GROUP_ENEMY_STRUCTURE = 3
+ENTITY_BUDGETS = (64, 32, 24, 24)        # token slots per group, in group order
+N_ENTITY_FEATURES = 13
+ENTITY_X_COLUMN = 5
+ENTITY_Y_COLUMN = 6
+N_UNIT_TYPES = max(t.value for t in UnitTypeId) + 2   # +1 for the padding index 0
+N_SPATIAL_CHANNELS = 8
+SPATIAL_SIZE = 64
+N_RESOURCE_FEATURES = 16
+INCOME_EMA_SECONDS = 10.0
+INCOME_NORM = 50.0          # minerals per game second; about three saturated bases
+
+_SNAPSHOT = DisplayType.Snapshot.value
+_CREEP_TUMOR_IDS = frozenset(t.value for t in (
+    UnitTypeId.CREEPTUMOR, UnitTypeId.CREEPTUMORBURROWED,
+    UnitTypeId.CREEPTUMORQUEEN, UnitTypeId.CREEPTUMORMISSILE,
+))
+# Lower = kept first when a group has more units than slots. Army units and queens
+# default to 0; counts of workers and larva are in the resource scalars anyway.
+_OWN_UNIT_PRIORITY = {
+    **{t.value: 1 for t in (
+        UnitTypeId.OVERLORD, UnitTypeId.OVERLORDTRANSPORT, UnitTypeId.OVERSEER,
+        UnitTypeId.OVERSEERSIEGEMODE, UnitTypeId.OVERLORDCOCOON, UnitTypeId.TRANSPORTOVERLORDCOCOON,
+    )},
+    **{t.value: 2 for t in (UnitTypeId.DRONE, UnitTypeId.BROODLING, UnitTypeId.LOCUSTMP, UnitTypeId.LOCUSTMPFLYING)},
+    **{t.value: 3 for t in (UnitTypeId.LARVA, UnitTypeId.EGG)},
+}
+_OWN_STRUCTURE_PRIORITY = {
+    **{t.value: 0 for t in (UnitTypeId.HATCHERY, UnitTypeId.LAIR, UnitTypeId.HIVE)},
+    **{t.value: 2 for t in (
+        UnitTypeId.EXTRACTOR, UnitTypeId.EXTRACTORRICH, UnitTypeId.SPINECRAWLER,
+        UnitTypeId.SPINECRAWLERUPROOTED, UnitTypeId.SPORECRAWLER, UnitTypeId.SPORECRAWLERUPROOTED,
+    )},
+}
+
 
 class TypeIndexedUnits(Units):
     """Units whose type filters (`units(X)`, `units.of_type(...)`) use a per-step index.
@@ -294,7 +356,7 @@ class Scaffold(BotAI):
 
     def __init__(
         self,
-        max_units_tracked: int = 200,
+        entity_budgets: tuple[int, int, int, int] = ENTITY_BUDGETS,
         reward_weights: dict | None = None,
         log_level: int = 0,
         min_attack_supply: float = 4.0,
@@ -302,9 +364,14 @@ class Scaffold(BotAI):
         attack_defend_radius: float = 50.0,
     ):
         super().__init__()
-        self.observation_space = ((4, 64, 64), 9, max_units_tracked * 11)
+        self.entity_budgets = tuple(int(b) for b in entity_budgets)
+        self.max_entities = sum(self.entity_budgets)
+        self.observation_space = (
+            (N_SPATIAL_CHANNELS, SPATIAL_SIZE, SPATIAL_SIZE),
+            N_RESOURCE_FEATURES,
+            (self.max_entities, N_ENTITY_FEATURES),
+        )
         self.total_actions = 41
-        self.max_units_tracked = max_units_tracked
         self.unit_command_uses_self_do = True
 
         self._reward_weights = {
@@ -373,9 +440,10 @@ class Scaffold(BotAI):
         self._reset_performance_accumulator()
         self._prev_metrics = None
         self._prev_minerals = None
-        self._prev_collected_minerals = None
         self._prev_time = None
         self._prev_score_cumulative = None
+        self._income_ema = 0.0
+        self._income_prev = None
         self.unit_tags_received_action = set()
 
     # =========================================================================
@@ -383,68 +451,141 @@ class Scaffold(BotAI):
     # =========================================================================
 
     def get_observation(self):
-        target_h = self.observation_space[0][1]
-        target_w = self.observation_space[0][2]
+        """Returns (spatial, resources, entities); see OBSERVATION SPEC at the top."""
+        size = SPATIAL_SIZE
+        map_w, map_h = self.game_info.map_size
+        map_diag = math.hypot(map_w, map_h)
+        bases = self._base_positions()
 
-        visibility = self.state.visibility.data_numpy.astype(np.float32)
-        creep      = self.state.creep.data_numpy.astype(np.float32)
-        pathing    = self.game_info.pathing_grid.data_numpy.astype(np.float32)
+        own_structures = [s for s in self.structures if s._proto.unit_type not in _CREEP_TUMOR_IDS]
+        enemy_structures = [s for s in self.enemy_structures if s._proto.unit_type not in _CREEP_TUMOR_IDS]
+        groups = (
+            (ENTITY_GROUP_OWN_UNIT, list(self.units), _OWN_UNIT_PRIORITY, False),
+            (ENTITY_GROUP_ENEMY_UNIT, list(self.enemy_units), None, True),
+            (ENTITY_GROUP_OWN_STRUCTURE, own_structures, _OWN_STRUCTURE_PRIORITY, False),
+            (ENTITY_GROUP_ENEMY_STRUCTURE, enemy_structures, None, True),
+        )
 
-        visibility = visibility / 2.0
+        entities = np.zeros((self.max_entities, N_ENTITY_FEATURES), dtype=np.float32)
+        densities = []
+        offset = 0
+        for (group, units, priority, nearest_first), budget in zip(groups, self.entity_budgets):
+            positions = self._positions(units)
+            densities.append(self._density_layer(positions, map_w, map_h, size))
+            rows = self._entity_rows(units, positions, group, budget, bases, priority, nearest_first,
+                                     map_w, map_h, map_diag)
+            entities[offset:offset + len(rows)] = rows
+            offset += budget
 
-        spatial_layers = np.stack(
+        visibility = self.state.visibility.data_numpy.astype(np.float32) / 2.0
+        creep = self.state.creep.data_numpy.astype(np.float32)
+        pathing = self.game_info.pathing_grid.data_numpy.astype(np.float32)
+        spatial = np.stack(
             [
-                self._static_height_layer(target_h, target_w),
-                self._resize_map(visibility, target_h, target_w),
-                self._resize_map(creep,      target_h, target_w),
-                self._resize_map(pathing,    target_h, target_w),
+                self._static_height_layer(size, size),
+                self._resize_map(visibility, size, size),
+                self._resize_map(creep, size, size),
+                self._resize_map(pathing, size, size),
+                *densities,
             ],
             axis=0,
         )
 
-        gas_available      = min(self.vespene / 1000.0, 1.0)
-        minerals_available = min(self.minerals / 1500.0, 1.0)
-        supply_used        = self.supply_used / 200.0
-        supply_cap         = self.supply_cap / 200.0
-        game_time          = min(self.time / 1800.0, 1.0)
-        drone_count        = self.units(UnitTypeId.DRONE).amount
-        ground_count       = sum(1 for u in self.units if not u.is_flying)
-        worker_count       = drone_count / 50.0
-        army_count         = max(ground_count - drone_count, 0) / 100.0
-        drone_supply       = (drone_count * 1) / 200.0
-
-        income_rate = 0.0
-        collected_minerals = float(getattr(self.state.score, "collected_minerals", 0.0))
-        if (
-            self._prev_collected_minerals is not None
-            and self._prev_time is not None
-            and self.time > self._prev_time
-        ):
-            dt = self.time - self._prev_time
-            income_rate = max(
-                0.0,
-                min((collected_minerals - self._prev_collected_minerals) / max(dt, 0.1), 1000),
-            ) / 0.5
-
+        enemy_race = self.enemy_race
         resources = np.array(
             [
-                gas_available,
-                minerals_available,
-                supply_used,
-                supply_cap,
-                game_time,
-                worker_count,
-                army_count,
-                drone_supply,
-                income_rate,
+                min(self.vespene / 1000.0, 1.0),
+                min(self.minerals / 1500.0, 1.0),
+                self.supply_used / 200.0,
+                self.supply_cap / 200.0,
+                min(self.time / 1800.0, 1.0),
+                self.units(UnitTypeId.DRONE).amount / 50.0,
+                self.units.of_type(set(self.army_units)).amount / 100.0,
+                min(self.larva.amount / 20.0, 1.0),
+                min(self._update_income_ema() / INCOME_NORM, 2.0),
+                self.supply_army / 200.0,
+                self.townhalls.amount / 6.0,
+                min(len(self.enemy_units) / 50.0, 2.0),
+                min(len(enemy_structures) / 30.0, 2.0),
+                float(enemy_race == Race.Terran),
+                float(enemy_race == Race.Zerg),
+                float(enemy_race == Race.Protoss),
             ],
             dtype=np.float32,
         )
+        return spatial, resources, entities
 
-        n_own = min(len(self.units), self.max_units_tracked)
-        n_enemy = min(len(self.enemy_units), self.max_units_tracked - n_own)
-        tracked = list(self.units[:n_own]) + list(self.enemy_units[:n_enemy])
-        return spatial_layers, resources, self.encode_units(tracked)
+    def _base_positions(self) -> np.ndarray:
+        if self.townhalls:
+            return np.array([(t._proto.pos.x, t._proto.pos.y) for t in self.townhalls], dtype=np.float32)
+        return np.array([tuple(self.start_location)], dtype=np.float32)
+
+    @staticmethod
+    def _positions(units) -> np.ndarray:
+        if not units:
+            return np.zeros((0, 2), dtype=np.float32)
+        return np.array([(u._proto.pos.x, u._proto.pos.y) for u in units], dtype=np.float32)
+
+    @staticmethod
+    def _density_layer(positions: np.ndarray, map_w: float, map_h: float, size: int) -> np.ndarray:
+        """Log count of units per cell, same [y, x] layout as the terrain layers."""
+        grid = np.zeros(size * size, dtype=np.float32)
+        if len(positions):
+            cols = np.clip((positions[:, 0] / map_w * size).astype(np.int64), 0, size - 1)
+            rows = np.clip((positions[:, 1] / map_h * size).astype(np.int64), 0, size - 1)
+            np.add.at(grid, rows * size + cols, 1.0)
+        return np.minimum(np.log1p(grid) / math.log1p(16.0), 1.0).reshape(size, size)
+
+    @staticmethod
+    def _entity_rows(units, positions, group, budget, bases, priority, nearest_first,
+                     map_w, map_h, map_diag) -> np.ndarray:
+        """Token rows for up to `budget` units of one group, most relevant first.
+
+        Reads fields straight from the protobuf: python-sc2's properties (weapon_cooldown
+        especially) cost tens of microseconds each, and this runs for ~150 units per step.
+        """
+        if not units:
+            return np.zeros((0, N_ENTITY_FEATURES), dtype=np.float32)
+        dist = np.sqrt(((positions[:, None, :] - bases[None, :, :]) ** 2).sum(-1)).min(axis=1)
+        order = range(len(units))
+        if nearest_first:
+            order = np.argsort(dist, kind="stable")
+        elif priority:
+            order = sorted(order, key=lambda i: priority.get(units[i]._proto.unit_type, 0))
+        rows = []
+        for i in list(order)[:budget]:
+            p = units[i]._proto
+            health_max, shield_max, energy_max = p.health_max, p.shield_max, p.energy_max
+            rows.append((
+                p.unit_type + 1,
+                group,
+                p.health / health_max if health_max > 0 else 0.0,
+                p.shield / shield_max if shield_max > 0 else 0.0,
+                p.energy / energy_max if energy_max > 0 else 0.0,
+                positions[i, 0] / map_w,
+                positions[i, 1] / map_h,
+                float(p.is_flying),
+                float(p.is_burrowed),
+                p.build_progress,
+                min(max(p.weapon_cooldown, 0.0), 32.0) / 32.0,
+                float(p.display_type == _SNAPSHOT),
+                min(dist[i] / map_diag, 1.0),
+            ))
+        return np.array(rows, dtype=np.float32)
+
+    def _update_income_ema(self) -> float:
+        """Minerals collected per game second, smoothed over ~INCOME_EMA_SECONDS."""
+        collected = float(getattr(self.state.score, "collected_minerals", 0.0))
+        now = self.time
+        prev = self._income_prev
+        if prev is None or now < prev[1]:
+            self._income_ema = 0.0
+        elif now > prev[1]:
+            dt = now - prev[1]
+            rate = max(0.0, collected - prev[0]) / dt
+            self._income_ema += (1.0 - math.exp(-dt / INCOME_EMA_SECONDS)) * (rate - self._income_ema)
+        self._income_prev = (collected, now)
+        return self._income_ema
 
     def _static_height_layer(self, target_h: int, target_w: int) -> np.ndarray:
         """Terrain height never changes within a game, so resize it once per game."""
@@ -471,32 +612,6 @@ class Scaffold(BotAI):
         tensor  = torch.from_numpy(layer).unsqueeze(0)
         resized = F.interpolate(tensor, size=(target_h, target_w), mode="nearest")
         return resized.squeeze(0).cpu().numpy().astype(np.float32)
-
-    def encode_units(self, units: list[Unit]) -> np.ndarray:
-        """Encode many units at once: same features as encode_unit, one array allocation."""
-        map_w, map_h = self.game_info.map_size
-        n_types = len(UnitTypeId)
-        rows = []
-        for unit in units:
-            health_max, shield_max, energy_max = unit.health_max, unit.shield_max, unit.energy_max
-            pos = unit.position
-            rows.append((
-                unit.type_id.value / n_types,
-                unit.health / health_max if health_max > 0 else 0.0,
-                unit.shield / shield_max if shield_max > 0 else 0.0,
-                unit.energy / energy_max if energy_max > 0 else 0.0,
-                pos.x / map_w,
-                pos.y / map_h,
-                float(unit.is_flying),
-                float(unit.is_mine),
-                float(unit.is_structure),
-                float(unit.is_burrowed),
-                unit.weapon_cooldown,
-            ))
-        return np.array(rows)
-
-    def encode_unit(self, unit: Unit) -> np.ndarray:
-        return self.encode_units([unit])[0]
 
     # =========================================================================
     # ACTION DISPATCH
@@ -1847,17 +1962,11 @@ class Scaffold(BotAI):
         supply_used  = self.supply_used
         supply_cap   = self.supply_cap
 
-        income_rate = 0.0
-        collected_minerals = float(getattr(score, "collected_minerals", 0.0))
-        if (
-            self._prev_collected_minerals is not None
-            and self._prev_time is not None
-            and self.time > self._prev_time
-        ):
-            dt = self.time - self._prev_time
-            income_rate = max(
-                0.0, min((collected_minerals - self._prev_collected_minerals) / max(dt, 0.1), 1000) / 0.5
-            )
+        # Smoothed income (get_observation updates it each step). The raw per-step rate
+        # used before was 0 on most steps, since minerals arrive 5 at a time, and capped
+        # at 1 on the rest, so the income potential flipped between 0 and its full
+        # weight almost every step: noise the critic could not predict.
+        income_rate = self._income_ema / INCOME_NORM
 
         if self.structures(UnitTypeId.HIVE).ready:
             tech_level = 2.0
@@ -1931,7 +2040,6 @@ class Scaffold(BotAI):
             self._prev_metrics          = current
             self._prev_minerals         = self.minerals
             self._prev_time             = self.time
-            self._prev_collected_minerals = float(getattr(self.state.score, "collected_minerals", 0.0))
             return 0.0
 
         reward = self._potential(current) - self._potential(self._prev_metrics)
@@ -1958,7 +2066,6 @@ class Scaffold(BotAI):
         self._prev_metrics            = current
         self._prev_minerals           = self.minerals
         self._prev_time               = self.time
-        self._prev_collected_minerals = float(getattr(self.state.score, "collected_minerals", 0.0))
 
         return float(max(-3.0, min(3.0, reward)))
 
@@ -2149,8 +2256,9 @@ class Scaffold(BotAI):
         self._reset_performance_accumulator()
         self._prev_metrics            = None
         self._prev_minerals           = None
-        self._prev_collected_minerals = None
         self._prev_time               = None
         self._prev_score_cumulative   = None
+        self._income_ema              = 0.0
+        self._income_prev             = None
         self._milestone_32_achieved   = False
         self._milestone_60_achieved   = False

@@ -15,16 +15,15 @@ from self_play import SCRIPTED_BOTS
 from staragent import StarAgent
 
 CONFIG_PATH = Path(__file__).with_name("play.toml")
-SCRIPTED_OPPONENTS = {bot_class.__name__: (race, bot_class) for race, bot_class in SCRIPTED_BOTS}
 
 
 def make_opponent(opponent: dict[str, str]):
     kind = opponent.get("type", "computer")
     if kind == "computer":
         return Computer(Race[opponent.get("race", "Random")], Difficulty[opponent.get("difficulty", "Easy")])
-    if kind not in SCRIPTED_OPPONENTS:
-        raise ValueError(f"Unknown opponent {kind!r}; expected 'computer' or one of {sorted(SCRIPTED_OPPONENTS)}")
-    race, bot_class = SCRIPTED_OPPONENTS[kind]
+    if kind not in SCRIPTED_BOTS:
+        raise ValueError(f"Unknown opponent {kind!r}; expected 'computer' or one of {sorted(SCRIPTED_BOTS)}")
+    race, bot_class = SCRIPTED_BOTS[kind]
     return Bot(race, bot_class(), name=kind)
 
 
@@ -32,7 +31,7 @@ def main() -> None:
     with CONFIG_PATH.open("rb") as f:
         config = tomllib.load(f)
 
-    agent = StarAgent(train_mode=False, log_mlflow=False, compile_model=config.get("compile_model", True))
+    agent = StarAgent(train_mode=False, compile_model=config.get("compile_model", True))
     agent.load_checkpoint(config["checkpoint"])
     star_bot = Bot(Race.Zerg, agent, name="Hannibal")
 

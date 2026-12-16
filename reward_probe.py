@@ -377,7 +377,7 @@ def build_scripted_probe_class(bot_class: type) -> type:
 
 class RewardProbeBot(StarAgent):
     def __init__(self, csv_logger: CSVLogger | None = None, agent_name: str = "staragent", opponent_name: str = "opponent", match_idx: int = 1):
-        super().__init__(train_mode=False, log_mlflow=False)
+        super().__init__(train_mode=False)
         self.reward_stats = RewardStats()
         self.csv_logger = csv_logger
         self.agent_name = agent_name

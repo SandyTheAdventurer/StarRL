@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import math
 from pathlib import Path
 from typing import Any
@@ -91,7 +92,9 @@ def update_elo(player_elo, opponent_elo, actual_score, elo_k = 32):
     expected = 1 / (1 + 10 ** ((opponent_elo - player_elo) / 400))
     return player_elo + elo_k * (actual_score - expected)
 
-def plot_radar_chart(scores: dict, output_path: str = "performance_radar.png"):
+def plot_radar_chart(scores: dict, output_path: str | None = None):
+    """Draw the four performance scores on a radar chart. With output_path, save it there
+    and close it; without, return the figure for the caller to log and close."""
     categories = ["Economic", "Military", "Macro", "Production"]
     values = [
         scores.get("economic_score", 0.0),
@@ -123,9 +126,12 @@ def plot_radar_chart(scores: dict, output_path: str = "performance_radar.png"):
     ax.fill(angles, values, color="#1f77b4", alpha=0.15)
 
     plt.title("Agent Performance Profile", size=14, y=1.08)
-    plt.tight_layout()
-    plt.savefig(output_path, dpi=150)
-    plt.close()
+    fig.tight_layout()
+    if output_path is None:
+        return fig
+    fig.savefig(output_path, dpi=150)
+    plt.close(fig)
+    return None
 
 class MLP(nn.Module):
     def __init__(
@@ -202,46 +208,61 @@ class RunningMeanStd:
         var = self.var.to(dtype=x.dtype, device=x.device)
         return (x - mean) / torch.sqrt(var + eps)
 
+    def state_dict(self) -> dict[str, float]:
+        return {"mean": float(self.mean), "var": float(self.var), "count": float(self.count)}
+
+    def load_state_dict(self, state: dict[str, float]):
+        self.mean = torch.tensor(state["mean"], dtype=torch.float64)
+        self.var = torch.tensor(state["var"], dtype=torch.float64)
+        self.count = float(state["count"])
+
+def _group_norm(channels: int) -> nn.GroupNorm:
+    return nn.GroupNorm(min(8, channels), channels)
+
+
 class ResBlock(nn.Module):
-    def __init__(self, in_channels, out_channels):
-        super(ResBlock, self).__init__()
-        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
-        self.bn1 = nn.BatchNorm2d(out_channels)
+    """3x3 residual block. GroupNorm has no batch statistics, so the block gives the
+    same output in rollouts (batch 1), PPO updates (batch 64) and eval mode."""
+    def __init__(self, channels: int):
+        super().__init__()
+        self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
+        self.norm1 = _group_norm(channels)
+        self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1)
+        self.norm2 = _group_norm(channels)
         self.act = nn.SiLU()
-        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1)
-        self.bn2 = nn.BatchNorm2d(out_channels)
 
     def forward(self, x):
-        identity = x
-        out = self.conv1(x)
-        out = self.bn1(out)
-        out = self.act(out)
-        out = self.conv2(out)
-        out = self.bn2(out)
-        out += identity
-        out = self.act(out)
-        return out
-    
+        out = self.act(self.norm1(self.conv1(x)))
+        out = self.norm2(self.conv2(out))
+        return self.act(out + x)
+
+
 class ImageFeatureExtractor(nn.Module):
-    def __init__(self, in_channels, out_channels):
-        super(ImageFeatureExtractor, self).__init__()
-        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
-        self.bn1 = nn.BatchNorm2d(out_channels)
-        self.act = nn.SiLU()
-        self.resblock1 = ResBlock(out_channels, out_channels)
-        self.resblock2 = ResBlock(out_channels, out_channels)
-        self.resblock3 = ResBlock(out_channels, out_channels)
-        self.pool = nn.AdaptiveAvgPool2d((1, 1))
+    """Strided CNN (64x64 -> 32 -> 16 -> 8) with a position-aware output.
+
+    The 8x8 map is flattened into a linear layer instead of global average pooling,
+    so the features still encode *where* things are on the map.
+    """
+    def __init__(self, in_channels: int, channels=(32, 64, 64), out_dim: int = 256, input_size: int = 64):
+        super().__init__()
+        layers = []
+        prev = in_channels
+        for ch in channels:
+            layers += [
+                nn.Conv2d(prev, ch, kernel_size=3, stride=2, padding=1),
+                _group_norm(ch),
+                nn.SiLU(),
+                ResBlock(ch),
+            ]
+            prev = ch
+        self.backbone = nn.Sequential(*layers)
+        self.squeeze = nn.Sequential(nn.Conv2d(prev, 16, kernel_size=1), nn.SiLU())
+        spatial = input_size // (2 ** len(channels))
+        self.proj = nn.Sequential(nn.Flatten(), nn.Linear(16 * spatial * spatial, out_dim), nn.SiLU())
+        self.out_dim = out_dim
 
     def forward(self, x):
-        out = self.conv1(x)
-        out = self.bn1(out)
-        out = self.act(out)
-        out = self.resblock1(out)
-        out = self.resblock2(out)
-        out = self.resblock3(out)
-        out = self.pool(out)
-        return out.flatten(1)
+        return self.proj(self.squeeze(self.backbone(x)))
 
 class ContinuousHead(nn.Module):
     def __init__(self, input_dim):
@@ -270,12 +291,16 @@ class DiscreteHead(nn.Module):
 
 class FactorizedActionHead(nn.Module):
     """Two-stage categorical head for factorized action selection."""
-    def __init__(self, input_dim: int, action_type_sizes: list[int]):
+    def __init__(self, input_dim: int, action_type_sizes: list[int], init_gain: float = 0.01):
         super().__init__()
         self.type_head = nn.Linear(input_dim, len(action_type_sizes))
-        self.action_heads = nn.ModuleList(
-            [nn.Linear(input_dim, size) for size in action_type_sizes]
-        )
+        action_heads = [nn.Linear(input_dim, size) for size in action_type_sizes]
+        # Small orthogonal init: the first policy is near-uniform but gradients still
+        # depend on the state (standard PPO practice).
+        for layer in [self.type_head, *action_heads]:
+            nn.init.orthogonal_(layer.weight, init_gain)
+            nn.init.zeros_(layer.bias)
+        self.action_heads = nn.ModuleList(action_heads)
 
     def forward(self, x):
         type_logits = self.type_head(x)
@@ -296,38 +321,84 @@ class MultiBinaryHead(nn.Module):
         return sample, log_prob
 
 class EntityEncoder(nn.Module):
-    def __init__(self, input_dim, d_model=128, n_heads=4, n_layers=2):
+    """Transformer over entity tokens with a learned unit-type embedding.
+
+    Token columns: [type_index, group, numeric features...]
+      type_index: UnitTypeId value + 1 (0 = padding)
+      group:      0 own unit, 1 enemy unit, 2 own structure, 3 enemy structure
+    Returns (per-token outputs, pooled vector). Pooling is a mean per group plus the
+    log token count per group, so "2 marines" and "30 marines" stay distinguishable.
+    """
+    N_GROUPS = 4
+
+    def __init__(self, n_unit_types: int, n_numeric: int, d_model: int = 128, n_heads: int = 4,
+                 n_layers: int = 2, out_dim: int = 256, max_tokens: int = 64):
         super().__init__()
-
-        self.input_proj = nn.Linear(input_dim, d_model)
-
-        encoder_layer = nn.TransformerEncoderLayer(
+        self.type_embed = nn.Embedding(n_unit_types, d_model, padding_idx=0)
+        self.group_embed = nn.Embedding(self.N_GROUPS, d_model)
+        self.numeric_proj = nn.Linear(n_numeric, d_model)
+        layer = nn.TransformerEncoderLayer(
             d_model=d_model,
             nhead=n_heads,
-            batch_first=True
+            dim_feedforward=2 * d_model,
+            dropout=0.0,          # dropout would make rollout and update log-probs disagree
+            batch_first=True,
+            norm_first=True,
         )
-
         self.transformer = nn.TransformerEncoder(
-            encoder_layer,
+            layer,
             num_layers=n_layers,
+            norm=nn.LayerNorm(d_model),
             enable_nested_tensor=False,
         )
+        self.pool_proj = nn.Sequential(nn.Linear(self.N_GROUPS * (d_model + 1), out_dim), nn.SiLU())
+        self.n_unit_types = n_unit_types
+        self.count_scale = math.log1p(max_tokens)
+        self.d_model = d_model
+        self.out_dim = out_dim
 
-    def forward(self, x, mask):
+    def forward(self, entities, mask):
+        valid = mask > 0.5                                                  # (B, N)
+        type_idx = entities[..., 0].round().long().clamp(0, self.n_unit_types - 1)
+        group = entities[..., 1].round().long().clamp(0, self.N_GROUPS - 1)
+        x = self.type_embed(type_idx) + self.group_embed(group) + self.numeric_proj(entities[..., 2:])
 
-        x = self.input_proj(x)
+        # A sample with no tokens at all would give NaN attention; let it attend to slot 0.
+        pad = ~valid
+        pad = torch.cat([pad[:, :1] & valid.any(dim=1, keepdim=True), pad[:, 1:]], dim=1)
+        x = self.transformer(x, src_key_padding_mask=pad)
+        weights = valid.unsqueeze(-1).to(x.dtype)
+        x = x * weights
 
-        key_padding_mask = (mask == 0)
+        onehot = F.one_hot(group, self.N_GROUPS).to(x.dtype) * weights      # (B, N, G)
+        counts = onehot.sum(dim=1)                                           # (B, G)
+        means = torch.einsum("bng,bnd->bgd", onehot, x) / counts.clamp(min=1.0).unsqueeze(-1)
+        count_feat = (torch.log1p(counts) / self.count_scale).unsqueeze(-1)
+        pooled = torch.cat([means, count_feat], dim=-1).flatten(1)          # (B, G * (d + 1))
+        return x, self.pool_proj(pooled)
 
-        x = self.transformer(x, src_key_padding_mask=key_padding_mask)
 
-        mask = mask.unsqueeze(-1)
-        x = x * mask
+class TargetPointerHead(nn.Module):
+    """Scores every entity token as a target, plus a final "no target" option.
 
-        pooled = x.sum(dim=1) / (mask.sum(dim=1) + 1e-6)
+    logit_i = <query(state), key(token_i)> / sqrt(d). "No target" falls back to the
+    scripted default target; its logit starts at `none_bias` so early training keeps
+    the scripted choice and learns when a specific target is better.
+    """
+    def __init__(self, state_dim: int, token_dim: int, d: int = 128, none_bias: float = 2.0):
+        super().__init__()
+        self.query = nn.Linear(state_dim, d)
+        self.key = nn.Linear(token_dim, d)
+        self.none_logit = nn.Linear(state_dim, 1)
+        nn.init.zeros_(self.none_logit.weight)
+        nn.init.constant_(self.none_logit.bias, none_bias)
+        self.scale = d ** -0.5
 
-        return pooled
-    
+    def forward(self, state, tokens):
+        scores = torch.einsum("bd,bnd->bn", self.query(state), self.key(tokens)) * self.scale
+        return torch.cat([scores, self.none_logit(state)], dim=-1)          # (B, N + 1)
+
+
 class RolloutBuffer:
     def __init__(self, device: str | torch.device = "cpu"):
         self.device = torch.device(device)
@@ -349,6 +420,27 @@ class RolloutBuffer:
         self.h_states = []
         self.c_states = []
 
+        self.action_types = []
+        self.action_locals = []
+        self.targets = []
+        self.action_params = []
+        self.param_log_probs = []
+        self.param_targets = []
+
+    def __len__(self):
+        return len(self.rewards)
+
+    def add_policy_extras(self, action_type: int, action_local: int, target: int,
+                          action_params=None, param_log_prob=None, param_target=None):
+        """Per-step data for the factorized action, target pointer and parameter heads."""
+        self.action_types.append(torch.as_tensor(action_type, dtype=torch.long, device=self.device))
+        self.action_locals.append(torch.as_tensor(action_local, dtype=torch.long, device=self.device))
+        self.targets.append(torch.as_tensor(target, dtype=torch.long, device=self.device))
+        if action_params is not None:
+            self.action_params.append(action_params.detach().to(self.device))
+            self.param_log_probs.append(param_log_prob.detach().to(self.device))
+            self.param_targets.append(param_target.to(self.device))
+
     def add(self, obs, action, log_prob, reward, done, value, lstm_state, action_mask=None):
         img, res, ent, mask = obs
         self.images.append(torch.as_tensor(img, dtype=torch.float16, device=self.device))
@@ -367,31 +459,3 @@ class RolloutBuffer:
         h, c = lstm_state
         self.h_states.append(h.detach().to(self.device).squeeze(0))
         self.c_states.append(c.detach().to(self.device).squeeze(0))
-
-class CrossAttentionFusion(nn.Module):
-    def __init__(self, image_dim, resource_dim, entity_dim, fusion_dim, n_heads):
-        super().__init__()
-        self.image_proj = nn.Linear(image_dim, fusion_dim)
-        self.resource_proj = nn.Linear(resource_dim, fusion_dim)
-        self.entity_proj = nn.Linear(entity_dim, fusion_dim)
-        self.fusion_token = nn.Parameter(torch.zeros(1, 1, fusion_dim))
-        self.attn = nn.MultiheadAttention(
-            fusion_dim,
-            n_heads,
-            batch_first=True,
-        )
-        nn.init.normal_(self.fusion_token, mean=0.0, std=0.02)
-
-    def forward(self, image_features, resource_features, entity_features):
-        tokens = torch.stack(
-            [
-                self.image_proj(image_features),
-                self.resource_proj(resource_features),
-                self.entity_proj(entity_features),
-            ],
-            dim=1,
-        )
-        query = self.fusion_token.expand(tokens.size(0), -1, -1)
-        attn_out, _ = self.attn(query, tokens, tokens, need_weights=False)
-        return (query + attn_out).squeeze(1)
-    

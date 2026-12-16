@@ -1,9 +1,15 @@
+import math
 import sys
+
+import numpy as np
 import sc2
 from sc2.main import run_game
 from sc2.data import Difficulty, Race, Result
 from sc2.player import Bot, Computer
-from scaffold import Scaffold
+from scaffold import ENTITY_BUDGETS, N_UNIT_TYPES, Scaffold
+
+# Iterations at which the observation and the reward are checked on the live game.
+OBSERVATION_CHECKS = (0, 100, 300)
 
 
 class TestAllActionsBot(Scaffold):
@@ -11,8 +17,13 @@ class TestAllActionsBot(Scaffold):
         super().__init__()
         self._action_results = {}
         self._results_ready = False
+        self._observation_errors = []
+        self._observations_checked = 0
 
     async def on_step(self, iteration: int):
+        if iteration in OBSERVATION_CHECKS:
+            self._check_observation(iteration)
+
         if iteration > 0 and self._results_ready:
             return
 
@@ -37,6 +48,27 @@ class TestAllActionsBot(Scaffold):
             else:
                 print("All actions OK")
 
+    def _check_observation(self, iteration: int):
+        """Observation shapes, ranges and token counts, plus a reward step, on real game state."""
+        try:
+            spatial, resources, entities = self.get_observation()
+            spatial_shape, n_resources, entity_shape = self.observation_space
+            assert spatial.shape == spatial_shape, spatial.shape
+            assert resources.shape == (n_resources,), resources.shape
+            assert entities.shape == entity_shape, entities.shape
+            for name, array in (("spatial", spatial), ("resources", resources), ("entities", entities)):
+                assert np.isfinite(array).all(), f"{name} has non-finite values"
+            assert spatial.min() >= 0 and spatial.max() <= 1, (spatial.min(), spatial.max())
+            assert entities[:, 0].max() < N_UNIT_TYPES
+            own_units = entities[:ENTITY_BUDGETS[0]]
+            assert int((own_units[:, 0] > 0).sum()) == min(len(self.units), ENTITY_BUDGETS[0])
+            self._compute_step_reward(True)
+            reward = self._compute_step_reward(True)
+            assert math.isfinite(reward), reward
+            self._observations_checked += 1
+        except Exception as e:
+            self._observation_errors.append((iteration, repr(e)))
+
 
 def main():
     bot = TestAllActionsBot()
@@ -55,6 +87,13 @@ def main():
         for idx, msg in failed:
             print(f"  Action {idx}: {msg}")
         sys.exit(1)
+    if bot._observation_errors:
+        print(f"Observation checks failed: {bot._observation_errors}")
+        sys.exit(1)
+    if bot._observations_checked == 0:
+        print("No observation was checked")
+        sys.exit(1)
+    print(f"Observation checks OK ({bot._observations_checked})")
 
 
 if __name__ == "__main__":
