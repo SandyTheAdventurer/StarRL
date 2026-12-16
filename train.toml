@@ -1,9 +1,10 @@
-# Training settings for self_play.py: how long to train, and the curriculum.
+# Training settings for train.py: how long to train, and the curriculum.
 #
 # Hannibal learns from scratch, without imitation pretraining. Instead of copying
 # replays, the curriculum orders its experience: opponents get harder stage by stage,
 # dense reward shaping fades out so that winning becomes the objective, tech unlocks
-# as it goes, and self-play takes over at the end. curriculum.py explains the logic.
+# as it goes, and self-play takes over at the end. hannibal/curriculum.py explains
+# the logic.
 #
 # A stage is passed when, over the last `window` games against the stage's gate
 # opponents, the win rate reaches `win_rate` (ties count as non-wins), with at least
@@ -19,9 +20,9 @@
 #   shaping_scale       multiplies the dense shaped reward; the win/loss reward
 #                       (+5 win, -5 loss, -2.5 tie) is never scaled
 #   ent_coef            entropy bonus: exploration, high early and lower later
-#   locked_actions      action names (scaffold.py, ACTION_IDS) masked out in the
-#                       stage. Locking morph_to_lair keeps out all Lair tech, and
-#                       morph_to_hive all Hive tech
+#   locked_actions      action names (hannibal/scaffold.py, ACTION_IDS) masked out
+#                       in the stage. Locking morph_to_lair keeps out all Lair tech,
+#                       and morph_to_hive all Hive tech
 #
 # Opponents, picked by weight:
 #   { kind = "passive" }                       an idle bot that never builds or fights

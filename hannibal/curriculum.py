@@ -50,7 +50,7 @@ class OpponentSpec:
     """One entry of a stage's opponent mix.
 
     kind:
-      passive   an idle bot that never builds or fights (bots/terran/noop_bot.py)
+      passive   an idle bot that never builds or fights (opponents/terran/noop_bot.py)
       builtin   the game's AI at `difficulty`, with `race` and `build`
       scripted  one of the python-sc2 example bots: `bot` is a class name or "any"
       self      a past snapshot of Hannibal: `pick` is "pfsp" or "latest"

@@ -11,8 +11,8 @@ from sc2.data import Difficulty, Race
 from sc2.main import run_game
 from sc2.player import Bot, Computer
 
-from self_play import SCRIPTED_BOTS
-from staragent import StarAgent
+from hannibal.agent import StarAgent
+from opponents import SCRIPTED_BOTS
 
 CONFIG_PATH = Path(__file__).with_name("play.toml")
 

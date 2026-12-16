@@ -1,18 +1,22 @@
+"""Scaffold, the game interface StarAgent plays through: it builds the observation
+(map image, resource vector, entity tokens), defines the action space and which
+actions are legal each step, carries out the chosen action with its parameters, and
+computes the shaped reward and the performance metrics of a game."""
+
+import math
+from collections.abc import Iterable
+
+import numpy as np
+import torch
+import torch.nn.functional as F
 from sc2.bot_ai import BotAI
 from sc2.data import DisplayType, Race
-from sc2.ids.unit_typeid import UnitTypeId
 from sc2.ids.ability_id import AbilityId
+from sc2.ids.unit_typeid import UnitTypeId
 from sc2.ids.upgrade_id import UpgradeId
 from sc2.position import Point2
 from sc2.unit import Unit
 from sc2.units import Units
-from collections.abc import Iterable
-import sc2
-import math
-import random
-import numpy as np
-import torch
-import torch.nn.functional as F
 
 # ---------------------------------------------------------------------------
 # ACTION SPACE  (40 actions total)
@@ -88,7 +92,7 @@ import torch.nn.functional as F
 # ACTION PARAMETER SPECIFICATION
 #
 # Each action can take up to N_ACTION_PARAMS continuous parameters in [0, 1].
-# The model outputs these via a sigmoid ParameterHead in staragent.py.
+# The model outputs these via a sigmoid ParameterHead (networks.py).
 #
 # param[0] = "quantity"   – how many units/structures to train/build (scaled per action)
 # param[1] = "aggression" – for military actions: how aggressively to commit
@@ -769,10 +773,8 @@ class Scaffold(BotAI):
         has_lurker_den_r  = self.structures(UnitTypeId.LURKERDENMP).ready.exists
         has_evo_r         = self.structures(UnitTypeId.EVOLUTIONCHAMBER).ready.exists
         has_hatchery      = self.townhalls.ready.exists
-        has_extractor_r   = self.structures(UnitTypeId.EXTRACTOR).ready.exists
         has_workers       = self.workers.exists
         has_larva         = self.larva.exists
-        has_queen         = self.units(UnitTypeId.QUEEN).ready.exists
         has_queen_energy  = self.units(UnitTypeId.QUEEN).filter(lambda q: q.energy >= 25).exists
         has_zergling      = self.units(UnitTypeId.ZERGLING).ready.exists
         has_hydra         = self.units(UnitTypeId.HYDRALISK).ready.exists

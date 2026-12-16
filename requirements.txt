@@ -1,0 +1,12 @@
+# Python 3.11 or newer. Tested with Python 3.14, torch 2.12, burnysc2 7.2.1 and alag 0.5.1.
+# To train on an NVIDIA GPU, install the CUDA build of torch:
+# https://pytorch.org/get-started/locally/
+burnysc2>=7.2.1
+torch
+numpy
+matplotlib
+alag>=0.5.1
+
+# Tests
+pytest
+pytest-xdist

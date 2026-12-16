@@ -1,23 +1,37 @@
+"""Reward probe: play short games and print the shaped reward of every step, to check its
+scale and sign before training on it.
+
+Settings are in reward_probe.toml next to this file. Run from the repo root:
+
+    python -m tools.reward_probe
+
+The probe player is a bot file from opponents/ with Scaffold's reward attached, or an
+untrained StarAgent. With offline = true it prints made-up scenarios instead of playing.
+"""
+
 from __future__ import annotations
 
-import argparse
 import csv
+import importlib.util
+import inspect
+import os
+import sys
+import tomllib
 from dataclasses import dataclass, field
+from pathlib import Path
 from statistics import mean
-from typing import Iterable
 
-import sc2
+from sc2 import maps
+from sc2.bot_ai import BotAI
 from sc2.data import Difficulty, Race
 from sc2.main import run_game
 from sc2.player import Bot, Computer
-import os
-import sys
-import importlib.util
-import inspect
-from typing import Optional
 
-from scaffold import Scaffold
-from staragent import StarAgent
+from hannibal.agent import StarAgent
+from hannibal.scaffold import Scaffold
+
+ROOT = Path(__file__).resolve().parents[1]
+CONFIG_PATH = Path(__file__).with_name("reward_probe.toml")
 
 
 @dataclass
@@ -273,26 +287,27 @@ def offline_reward_report(reward_weights: dict[str, float]) -> None:
         print(f"[RewardProbe]   {key}: {reward_weights[key]:+.4f}")
 
 
-def discover_bots(bots_dir: str = "bots") -> list[str]:
-    candidates = []
-    root = os.path.abspath(bots_dir)
-    if not os.path.isdir(root):
-        return candidates
-    for sub in os.listdir(root):
-        subpath = os.path.join(root, sub)
-        if not os.path.isdir(subpath):
-            continue
-        for fname in os.listdir(subpath):
-            if not fname.endswith(".py"):
-                continue
-            if fname == "__init__.py":
-                continue
-            rel = os.path.join("bots", sub, fname)
-            candidates.append(rel)
-    return sorted(candidates)
+def discover_bots() -> list[str]:
+    """The bot files in opponents/, as paths from the repo root."""
+    return sorted(
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / "opponents").glob("*/*.py")
+        if path.name != "__init__.py"
+    )
 
 
-def load_bot_class_from_path(path: str) -> Optional[type]:
+def resolve_bot_path(setting: str) -> str | None:
+    """A bot file from reward_probe.toml as an absolute path; None for "" (no bot file)."""
+    if not setting:
+        return None
+    path = ROOT / setting
+    if not path.is_file():
+        available = "\n".join(f"  {bot}" for bot in discover_bots())
+        raise SystemExit(f"{CONFIG_PATH.name}: there is no bot file {setting}. Bot files:\n{available}")
+    return str(path)
+
+
+def load_bot_class_from_path(path: str) -> type | None:
     path = os.path.abspath(path)
     if not os.path.exists(path):
         return None
@@ -308,7 +323,7 @@ def load_bot_class_from_path(path: str) -> Optional[type]:
         return None
     for _, obj in inspect.getmembers(mod, inspect.isclass):
         try:
-            if issubclass(obj, sc2.bot_ai.BotAI) and obj is not sc2.bot_ai.BotAI:
+            if issubclass(obj, BotAI) and obj is not BotAI:
                 return obj
         except Exception:
             continue
@@ -410,89 +425,64 @@ class RewardProbeBot(StarAgent):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run a short match and print reward range.")
-    parser.add_argument("--map", default="CeruleanFallLE", help="SC2 map name")
-    parser.add_argument("--difficulty", default="Easy", help="Computer difficulty")
-    parser.add_argument("--time-limit", type=int, default=5 * 60, help="Game time limit in seconds")
-    parser.add_argument("--offline", action="store_true", help="Print synthetic reward scenarios instead of running SC2")
-    parser.add_argument("--list", action="store_true", help="List available bots under bots/ and exit")
-    parser.add_argument("--agent", default=None, help="Relative path to scripted bot for the probe agent (e.g. bots/zerg/zerg_rush.py)")
-    parser.add_argument("--opponent", default=None, help="Relative path to opponent bot file under bots/ (e.g. bots/zerg/zerg_rush.py)")
-    parser.add_argument("--matches", type=int, default=1, help="Number of matches to run vs the opponent")
-    parser.add_argument("--csv", default="reward_probe.csv", help="CSV output path (default: reward_probe.csv)")
-    parser.add_argument("--no-csv", action="store_true", help="Disable CSV output")
-    args = parser.parse_args()
+    with CONFIG_PATH.open("rb") as f:
+        config = tomllib.load(f)
 
-    if args.list:
-        bots = discover_bots()
-        print("[RewardProbe] available bots:")
-        for b in bots:
-            print(f"  - {b}")
-        return
-
-    if args.offline:
+    if config.get("offline", False):
         offline_reward_report(Scaffold()._reward_weights)
         return
 
-    difficulty = getattr(Difficulty, args.difficulty)
-    bots_list = discover_bots()
+    difficulty = Difficulty[config.get("difficulty", "Easy")]
+    map_name = config.get("map", "CeruleanFallLE")
+    time_limit = config.get("time_limit_seconds", 5 * 60)
+    matches = config.get("matches", 1)
+    agent_path = resolve_bot_path(config.get("agent", "opponents/zerg/zerg_rush.py"))
+    opponent_path = resolve_bot_path(config.get("opponent", "opponents/terran/cyclone_push.py"))
 
-    agent_path = args.agent
-    if agent_path is None and bots_list:
-        agent_path = bots_list[-1]
-
-    agent_race = Race.Zerg
-    agent_bot = None
+    probe_class = None
     if agent_path is not None:
-        agent_file = os.path.abspath(agent_path)
-        agent_race = infer_race_from_path(agent_file)
-        AgentClass = load_bot_class_from_path(agent_file)
-        if AgentClass is None:
-            print(f"[RewardProbe] failed to load agent bot from {agent_file}; using StarAgent instead")
+        agent_class = load_bot_class_from_path(agent_path)
+        if agent_class is None:
+            print(f"[RewardProbe] failed to load agent bot from {agent_path}; using StarAgent instead")
         else:
-            agent_bot = build_scripted_probe_class(AgentClass)()
+            probe_class = build_scripted_probe_class(agent_class)
+    if probe_class is not None and agent_path is not None:
+        agent_race = infer_race_from_path(agent_path)
+        agent_name = os.path.basename(agent_path)
+    else:
+        agent_race = Race.Zerg
+        agent_name = "staragent"
 
-    csv_logger = None if args.no_csv else CSVLogger(args.csv)
-
-    if agent_bot is None:
-        agent_bot = RewardProbeBot(csv_logger=csv_logger)
-
-    opponent_path = args.opponent
-    if opponent_path is None:
-        opponent_path = None if not bots_list else bots_list[4]
-
-    OppClass = None
-    opp_race = Race.Random
+    opponent_class = None
+    opponent_race = Race.Random
     if opponent_path is not None:
-        opponent_file = os.path.abspath(opponent_path)
-        opp_race = infer_race_from_path(opponent_file)
-        OppClass = load_bot_class_from_path(opponent_file)
-        if OppClass is None:
-            print(f"[RewardProbe] failed to load opponent bot from {opponent_file}; falling back to Computer")
+        opponent_race = infer_race_from_path(opponent_path)
+        opponent_class = load_bot_class_from_path(opponent_path)
+        if opponent_class is None:
+            print(f"[RewardProbe] failed to load opponent bot from {opponent_path}; falling back to Computer")
+    if opponent_class is not None and opponent_path is not None:
+        opponent_name = os.path.basename(opponent_path)
+    else:
+        opponent_name = f"Computer_{difficulty.name}"
+
+    csv_setting = config.get("csv", "reward_probe.csv")
+    csv_logger = CSVLogger(str(ROOT / csv_setting)) if csv_setting else None
 
     print(
-        f"[RewardProbe] running map={args.map} difficulty={difficulty.name} "
-        f"time_limit={args.time_limit}s agent={agent_path} opponent={opponent_path}"
+        f"[RewardProbe] running map={map_name} difficulty={difficulty.name} "
+        f"time_limit={time_limit}s agent={agent_name} opponent={opponent_name}"
     )
-    for match_i in range(args.matches):
+    for match_i in range(matches):
+        # A new probe bot each match, so nothing carries over between games.
+        agent_bot = None
         try:
-            if opponent_path is None or OppClass is None:
-                opponent_player = Computer(Race.Random, difficulty)
-            else:
-                opponent_player = Bot(race=opp_race, ai=OppClass())
-
-            # Recreate the agent bot each match to reset state
-            agent_name = os.path.basename(agent_path) if agent_path else "staragent"
-            opponent_name = os.path.basename(opponent_path) if opponent_path else f"Computer_{difficulty.name}"
-            if agent_bot is not None and agent_path is not None and agent_bot.__class__.__name__.startswith("ScriptedRewardProbe"):
-                agent_class = load_bot_class_from_path(os.path.abspath(agent_path))
-                if agent_class is not None:
-                    agent_bot = build_scripted_probe_class(agent_class)(
-                        csv_logger=csv_logger,
-                        agent_name=agent_name,
-                        opponent_name=opponent_name,
-                        match_idx=match_i + 1,
-                    )
+            if probe_class is not None:
+                agent_bot = probe_class(
+                    csv_logger=csv_logger,
+                    agent_name=agent_name,
+                    opponent_name=opponent_name,
+                    match_idx=match_i + 1,
+                )
             else:
                 agent_bot = RewardProbeBot(
                     csv_logger=csv_logger,
@@ -500,22 +490,26 @@ def main() -> None:
                     opponent_name=opponent_name,
                     match_idx=match_i + 1,
                 )
+            if opponent_class is None:
+                opponent_player = Computer(Race.Random, difficulty)
+            else:
+                opponent_player = Bot(race=opponent_race, ai=opponent_class())
 
             result = run_game(
-                sc2.maps.get(args.map),
+                maps.get(map_name),
                 [Bot(agent_race, agent_bot), opponent_player],
                 realtime=False,
-                game_time_limit=args.time_limit,
+                game_time_limit=time_limit,
             )
-            print(f"[RewardProbe] match={match_i+1}/{args.matches} result={result}")
+            print(f"[RewardProbe] match={match_i+1}/{matches} result={result}")
             print(f"[RewardProbe] final_summary: {agent_bot.reward_stats.summary()}")
         except Exception as exc:
             print(f"[RewardProbe] live SC2 match failed: {exc}")
-            offline_reward_report(agent_bot._reward_weights)
+            weights = agent_bot._reward_weights if agent_bot is not None else Scaffold()._reward_weights
+            offline_reward_report(weights)
 
     if csv_logger is not None:
         csv_logger.close()
-
 
 if __name__ == "__main__":
     main()

@@ -1,42 +1,52 @@
-from scaffold import (
-    Scaffold,
-    N_ACTION_PARAMS,
-    ACTION_IDS,
-    ACTION_TYPE_NAMES,
-    ACTIONS_BY_TYPE,
-    ACTION_TYPE_FOR_ACTION,
-    ACTION_LOCAL_INDEX,
-    ATTACK_TARGET_ACTIONS,
-    RETREAT_TARGET_ACTIONS,
-    ENTITY_BUDGETS,
-    ENTITY_GROUP_ENEMY_UNIT,
-    ENTITY_GROUP_OWN_STRUCTURE,
-    ENTITY_GROUP_ENEMY_STRUCTURE,
-    ENTITY_X_COLUMN,
-    ENTITY_Y_COLUMN,
-    N_ENTITY_FEATURES,
-    N_UNIT_TYPES,
-)
-import torch
+"""StarAgent, the network Hannibal plays with, and its PPO training.
+
+Each step the observation (map image, resources, entity tokens) is encoded, fused and
+run through an LSTM and an MLP trunk. Four heads read the result: a factorized action
+head (action type, then action), a pointer that picks the target entity, a Gaussian
+head for the action's continuous parameters, and the critic. Scaffold, the base
+class, turns the chosen action into game commands and computes the reward.
+"""
+
 from itertools import chain
-from sc2.data import Result
-from utils import (
-    MLP,
-    ImageFeatureExtractor,
-    FactorizedActionHead,
-    EntityEncoder,
-    TargetPointerHead,
-    RolloutBuffer,
-    RunningMeanStd,
-)
-from torch.amp import autocast, GradScaler
+
+import numpy as np
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import numpy as np
- 
+from sc2.data import Result
+from torch.amp import GradScaler, autocast
+
+from hannibal.networks import (
+    MLP,
+    EntityEncoder,
+    FactorizedActionHead,
+    ImageFeatureExtractor,
+    ParameterHead,
+    TargetPointerHead,
+)
+from hannibal.rollout import RolloutBuffer, RunningMeanStd
+from hannibal.scaffold import (
+    ACTION_IDS,
+    ACTION_LOCAL_INDEX,
+    ACTION_TYPE_FOR_ACTION,
+    ACTION_TYPE_NAMES,
+    ACTIONS_BY_TYPE,
+    ATTACK_TARGET_ACTIONS,
+    ENTITY_BUDGETS,
+    ENTITY_GROUP_ENEMY_STRUCTURE,
+    ENTITY_GROUP_ENEMY_UNIT,
+    ENTITY_GROUP_OWN_STRUCTURE,
+    ENTITY_X_COLUMN,
+    ENTITY_Y_COLUMN,
+    N_ACTION_PARAMS,
+    N_ENTITY_FEATURES,
+    N_UNIT_TYPES,
+    RETREAT_TARGET_ACTIONS,
+    Scaffold,
+)
 
 # Bump when the network's shape or inputs change. Checkpoints from another
-# architecture cannot be loaded; self_play.py keeps each architecture's runs apart.
+# architecture cannot be loaded; train.py keeps each architecture's runs apart.
 ARCH_VERSION = 2
 
 # Continuous params the policy outputs: quantity and aggression. The attack/retreat
@@ -55,43 +65,6 @@ LATEST_VALUE_STATS = frozenset({
     "ppo/updates_total", "ppo/updates_in_episode", "ppo/learning_rate", "ppo/loss_scale",
 })
 
-
-class ParameterHead(nn.Module):
-    """Gaussian head for continuous action parameters in (0, 1).
-
-      param[0] = quantity    – how many units/orders to issue
-      param[1] = aggression  – military commitment level
-
-    raw ~ Normal(mean, std), param = sigmoid(raw). The mean is unbounded so a param
-    can settle anywhere in (0, 1). (It used to be squashed into (0, 1) itself, which
-    kept sigmoid(mean) between 0.5 and 0.73.) Trained with a PPO-style loss on the
-    Gaussian log-probability, plus a small supervised pull toward each action's default.
-    """
-    def __init__(self, input_dim: int, n_params: int = N_POLICY_PARAMS, hidden_dim: int = 128):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
-            nn.ReLU(),
-            nn.Linear(hidden_dim, n_params),
-        )
-        nn.init.orthogonal_(self.net[-1].weight, 0.01)
-        nn.init.zeros_(self.net[-1].bias)
-        self.log_std = nn.Parameter(torch.zeros(n_params))  # learnable std per param
-
-    def forward(self, x):
-        mean = self.net(x)                          # (B, n_params), pre-sigmoid
-        std  = torch.exp(self.log_std.clamp(-4, 1)) # (n_params,)
-        return mean, std
-
-    def sample(self, x):
-        """Sample params and return (params, log_prob)."""
-        mean, std = self(x)
-        dist = torch.distributions.Normal(mean, std, validate_args=False)
-        raw  = dist.rsample()                      # reparameterised
-        params = torch.sigmoid(raw)                # clamp to (0,1)
-        # log_prob with change-of-variables for sigmoid squashing
-        log_prob = dist.log_prob(raw) - torch.log(params * (1 - params) + 1e-6)
-        return params, log_prob.sum(dim=-1)        # sum over param dims
 
 class StarAgent(Scaffold):
     def __init__(self,
@@ -202,7 +175,7 @@ class StarAgent(Scaffold):
         self.target_kl = target_kl
         self.param_supervised_coef = param_supervised_coef
         self.enable_coords = bool(enable_coords)
-        # Per-stage curriculum settings; self_play.py sets them with apply_curriculum().
+        # Per-stage curriculum settings; train.py sets them with apply_curriculum().
         self.shaping_scale = 1.0
         self._locked_actions = torch.zeros(0, dtype=torch.long)
 
@@ -279,7 +252,6 @@ class StarAgent(Scaffold):
             state_dim=hidden_size,
             token_dim=transformer_hidden_size,
         )
-        self.train_mode = train_mode
         self.train_mode = train_mode
         modules = [
             self.image_extractor,
@@ -552,7 +524,7 @@ class StarAgent(Scaffold):
             raise ValueError(
                 f"{checkpoint_path} was saved by model architecture {version}, but this code is "
                 f"architecture {ARCH_VERSION}; its weights don't fit. Use a checkpoint trained with "
-                f"this code (self_play.py writes them to checkpoints/arch{ARCH_VERSION}/)."
+                f"this code (train.py writes them to checkpoints/arch{ARCH_VERSION}/)."
             )
         for name in CHECKPOINT_MODULES:
             self._get_unwrapped(getattr(self, name)).load_state_dict(checkpoint[name])

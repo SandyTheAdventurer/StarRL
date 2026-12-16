@@ -1,7 +1,8 @@
 """GPU checks at the real rollout size: speed, memory, and the torch.compile path.
 
-Run this file on its own (the laptop GPU has 4 GB), with -s to see the timings:
-    python3 -m pytest test_model_gpu_pytest.py -s
+Run this file on its own (the laptop GPU has 4 GB), with -s to see the timings. It is
+marked gpu, which the default test run leaves out:
+    python3 -m pytest tests/test_model_gpu.py -m gpu -s
 """
 
 import math
@@ -12,11 +13,15 @@ import numpy as np
 import pytest
 import torch
 
-from scaffold import ACTION_IDS
-from staragent import StarAgent
-from test_model_pytest import fill_rollout, make_obs
+from hannibal.agent import StarAgent
+from hannibal.scaffold import ACTION_IDS
+# pytest puts tests/ on sys.path, so test_model.py imports as test_model.
+from test_model import fill_rollout, make_obs  # pyright: ignore[reportImplicitRelativeImport]
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU"),
+]
 
 
 def cuda_agent(**kwargs):
@@ -72,7 +77,7 @@ def test_full_rollout_ppo_update_fits_in_memory():
 
 
 def test_compiled_model_matches_eager(tmp_path):
-    """self_play.py trains with compile_model=True, and torch.compile only fails on the
+    """train.py trains with compile_model=True, and torch.compile only fails on the
     first forward pass, mid-game. Check it compiles, agrees with eager, and trains."""
     eager = cuda_agent(compile_model=False)
     path = tmp_path / "weights.pt"

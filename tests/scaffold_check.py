@@ -1,12 +1,20 @@
+"""Plays one short game against the built-in AI, tries every Scaffold action, and checks
+the observation and the reward on the live game. Exits with 1 if any check fails.
+
+test_scaffold.py runs it in its own process. To run it by hand, from the repo root:
+    PYTHONPATH=. python3 tests/scaffold_check.py
+"""
+
 import math
 import sys
 
 import numpy as np
-import sc2
+from sc2 import maps
+from sc2.data import Difficulty, Race
 from sc2.main import run_game
-from sc2.data import Difficulty, Race, Result
 from sc2.player import Bot, Computer
-from scaffold import ENTITY_BUDGETS, N_UNIT_TYPES, Scaffold
+
+from hannibal.scaffold import ENTITY_BUDGETS, N_UNIT_TYPES, Scaffold
 
 # Iterations at which the observation and the reward are checked on the live game.
 OBSERVATION_CHECKS = (0, 100, 300)
@@ -74,7 +82,7 @@ def main():
     bot = TestAllActionsBot()
 
     result = run_game(
-        sc2.maps.get("CeruleanFallLE"),
+        maps.get("CeruleanFallLE"),
         [Bot(race=Race.Zerg, ai=bot), Computer(Race.Random, Difficulty.Easy)],
         realtime=False,
         game_time_limit=5 * 60,

@@ -1,7 +1,7 @@
 """Offline checks of the StarAgent network and its observation helpers.
 
 No game needed, and everything runs on the CPU, so this file can run next to other
-tests. test_model_gpu_pytest.py has the GPU memory and speed checks.
+tests. test_model_gpu.py has the GPU memory and speed checks.
 """
 
 import math
@@ -12,7 +12,9 @@ import numpy as np
 import pytest
 import torch
 
-from scaffold import (
+from hannibal.agent import CHECKPOINT_MODULES, StarAgent
+from hannibal.networks import EntityEncoder
+from hannibal.scaffold import (
     ACTION_IDS,
     ACTION_LOCAL_INDEX,
     ACTION_TYPE_FOR_ACTION,
@@ -30,8 +32,6 @@ from scaffold import (
     SPATIAL_SIZE,
     Scaffold,
 )
-from staragent import CHECKPOINT_MODULES, StarAgent
-from utils import EntityEncoder
 
 N_TOKENS = sum(ENTITY_BUDGETS)
 NO_TARGET = N_TOKENS

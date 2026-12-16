@@ -1,11 +1,13 @@
+"""AI Arena's entry point for the bot (ladderbots.json names it). With --LadderServer it
+joins the ladder game it is given; without, it plays a local game against the built-in AI.
+"""
+
 import os
 import sys
 
 # Ensure cache dirs are writable in containers without a user entry.
 _cache_root = os.environ.setdefault("XDG_CACHE_HOME", "/tmp/.cache")
-os.environ.setdefault("MPLCONFIGDIR", os.path.join(_cache_root, "matplotlib"))
 os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", os.path.join(_cache_root, "torchinductor"))
-os.makedirs(os.environ["MPLCONFIGDIR"], exist_ok=True)
 os.makedirs(os.environ["TORCHINDUCTOR_CACHE_DIR"], exist_ok=True)
 
 from sc2 import maps
@@ -13,8 +15,9 @@ from sc2.data import Difficulty, Race
 from sc2.main import run_game
 from sc2.player import Bot, Computer
 
-from bot import CompetitiveBot
-from ladder import run_ladder_game
+# In the zip AI Arena runs, bot.py and ladder.py sit next to this file.
+from bot import CompetitiveBot  # pyright: ignore[reportImplicitRelativeImport]
+from ladder import run_ladder_game  # pyright: ignore[reportImplicitRelativeImport]
 
 bot = Bot(Race.Zerg, CompetitiveBot())
 

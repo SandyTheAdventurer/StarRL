@@ -1,0 +1,12 @@
+# Tool settings only. StarRL runs from this folder and isn't installed as a package;
+# its dependencies are in requirements.txt.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+# The GPU and game tests are left out unless asked for with -m gpu or -m game.
+addopts = "-m 'not gpu and not game'"
+markers = [
+    "gpu: needs a CUDA GPU; run tests/test_model_gpu.py on its own (the laptop GPU has 4 GB)",
+    "game: plays a StarCraft II game (needs SC2PATH)",
+]

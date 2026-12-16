@@ -1,7 +1,8 @@
-# Settings for main.py: play a trained checkpoint against an opponent.
+# Settings for play.py: play a trained checkpoint against an opponent.
 
-# Must come from the current architecture: self_play.py writes them to
+# Must come from the current architecture: train.py writes them to
 # checkpoints/arch2/. Older checkpoints (e.g. hannibal_v53.pt) no longer load.
+# aiarena/build.py packs this checkpoint into the AI Arena upload.
 checkpoint = "checkpoints/arch2/hannibal_v1.pt"
 map = "CeruleanFallLE"
 episodes = 1
@@ -11,7 +12,7 @@ render = true
 compile_model = true   # torch.compile: faster games, slower startup
 
 [opponent]
-# "computer" for the built-in AI, or a scripted bot from self_play.SCRIPTED_BOTS:
+# "computer" for the built-in AI, or a scripted bot from opponents.SCRIPTED_BOTS:
 # Hydralisk, BroodlordBot, ZergRushBot, CannonRushBot, ThreebaseVoidrayBot,
 # WarpGateBot, CyclonePush, MassReaperBot, BCRushBot, ProxyRaxBot
 type = "computer"

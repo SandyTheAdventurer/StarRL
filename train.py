@@ -1,9 +1,9 @@
 """Train Hannibal from scratch, following the curriculum in train.toml.
 
 Each round plays one game against an opponent the current curriculum stage picks (see
-curriculum.py); StarAgent trains with PPO during and after the game. Results feed the
-Elo ratings, the stage's promotion check and prioritized self-play. Each round's
-metrics, snapshots and promotions are logged to an alag run (see [logging] in
+hannibal/curriculum.py); StarAgent trains with PPO during and after the game. Results
+feed the Elo ratings, the stage's promotion check and prioritized self-play. Each
+round's metrics, snapshots and promotions are logged to an alag run (see [logging] in
 train.toml; run `alag` to open the viewer). Press Ctrl+C to stop: the game in progress
 finishes, a checkpoint and the training state are saved, and the next run resumes
 from them, logging to the same alag run.
@@ -21,26 +21,17 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 from alag import ALAG
-from utils import update_elo, evaluate_agent, plot_radar_chart
 from sc2 import maps as sc2_maps
 from sc2.data import AIBuild, Difficulty, Race, Result
 from sc2.main import run_game
 from sc2.player import Bot, Computer
 
-from bots.protoss.cannon_rush import CannonRushBot
-from bots.protoss.threebase_voidray import ThreebaseVoidrayBot
-from bots.protoss.warpgate_push import WarpGateBot
-from bots.terran.cyclone_push import CyclonePush
-from bots.terran.mass_reaper import MassReaperBot
-from bots.terran.noop_bot import NoopBot
-from bots.terran.onebase_battlecruiser import BCRushBot
-from bots.terran.proxy_rax import ProxyRaxBot
-from bots.zerg.hydralisk_push import Hydralisk
-from bots.zerg.onebase_broodlord import BroodlordBot
-from bots.zerg.zerg_rush import ZergRushBot
-from curriculum import LADDER_MAPS, Curriculum, Matchup
-from scaffold import ACTION_IDS
-from staragent import ARCH_VERSION, StarAgent
+from hannibal.agent import ARCH_VERSION, StarAgent
+from hannibal.curriculum import LADDER_MAPS, Curriculum, Matchup
+from hannibal.evaluation import evaluate_agent, plot_radar_chart, update_elo
+from hannibal.scaffold import ACTION_IDS
+from opponents import SCRIPTED_BOTS
+from opponents.terran.noop_bot import NoopBot
 
 
 class PortpickerFilter(logging.Filter):
@@ -74,7 +65,7 @@ class ColoredFormatter(logging.Formatter):
             record.levelname = original_levelname
 
 
-logger = logging.getLogger("self_play")
+logger = logging.getLogger("train")
 logger.setLevel(logging.INFO)
 logger.handlers.clear()
 handler = logging.StreamHandler()
@@ -105,23 +96,6 @@ RECENT_WINRATE_WINDOWS = [10, 20]
 RECENT_SELFPLAY_WINDOWS = [5, 10]
 SELFPLAY_SAVE_WINDOW = 5
 ELO_INITIAL = 1200
-
-# Scripted opponents by class name, as train.toml names them.
-SCRIPTED_BOTS = {
-    bot_class.__name__: (race, bot_class)
-    for race, bot_class in (
-        (Race.Zerg, Hydralisk),
-        (Race.Zerg, BroodlordBot),
-        (Race.Zerg, ZergRushBot),
-        (Race.Protoss, CannonRushBot),
-        (Race.Protoss, ThreebaseVoidrayBot),
-        (Race.Protoss, WarpGateBot),
-        (Race.Terran, CyclonePush),
-        (Race.Terran, MassReaperBot),
-        (Race.Terran, BCRushBot),
-        (Race.Terran, ProxyRaxBot),
-    )
-}
 
 RACES = {"random": Race.Random, "terran": Race.Terran, "zerg": Race.Zerg, "protoss": Race.Protoss}
 AI_BUILDS = {

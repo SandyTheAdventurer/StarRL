@@ -1,0 +1,19 @@
+# Settings for tools/reward_probe.py. Run it from the repo root:
+#     python -m tools.reward_probe
+# It plays short games and prints the shaped reward of every step.
+
+# The probe player: a bot file (a path from the repo root, any .py in opponents/),
+# measured with Scaffold's reward; "" for an untrained StarAgent.
+agent = "opponents/zerg/zerg_rush.py"
+# The opponent: a bot file, or "" for the built-in AI at `difficulty`, random race.
+opponent = "opponents/terran/cyclone_push.py"
+# VeryEasy, Easy, Medium, MediumHard, Hard, Harder, VeryHard,
+# CheatVision, CheatMoney, CheatInsane
+difficulty = "Easy"
+map = "CeruleanFallLE"
+time_limit_seconds = 300
+matches = 1
+# Every step's reward is appended here (a path from the repo root); "" for no CSV.
+csv = "reward_probe.csv"
+# true: print the reward of a few made-up scenarios instead of playing a game.
+offline = false

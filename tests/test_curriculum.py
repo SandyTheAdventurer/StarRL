@@ -10,10 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from curriculum import Curriculum, Matchup
+from hannibal.curriculum import Curriculum, Matchup
 
-TRAIN_TOML = Path(__file__).with_name("train.toml")
-# Class names of self_play.SCRIPTED_BOTS (not imported: self_play loads sc2, torch and the bots).
+TRAIN_TOML = Path(__file__).resolve().parents[1] / "train.toml"
+# Class names of opponents.SCRIPTED_BOTS (not imported: that loads sc2 and every bot).
 SCRIPTED_BOTS = [
     "Hydralisk", "BroodlordBot", "ZergRushBot", "CannonRushBot", "ThreebaseVoidrayBot",
     "WarpGateBot", "CyclonePush", "MassReaperBot", "BCRushBot", "ProxyRaxBot",
@@ -64,7 +64,7 @@ def play(curriculum, results, rng=None):
 # ── train.toml ───────────────────────────────────────────────────────────────
 
 def test_train_toml_is_a_valid_curriculum():
-    from scaffold import ACTION_IDS
+    from hannibal.scaffold import ACTION_IDS
 
     curriculum = Curriculum.from_toml(TRAIN_TOML, scripted_bots=SCRIPTED_BOTS, action_names=ACTION_IDS)
     stages = curriculum.stages

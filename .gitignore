@@ -1,15 +1,19 @@
+# StarCraft II install (point SC2PATH here)
 StarCraftII/
-.vscode/
-.venv
-__pycache__/
-.ruff_cache/
-datasets/
+
+# Training output: snapshots, resume state, Elo ratings, alag runs
 checkpoints/
-runs/
-mlflow.db
-charts/
-elo_ratings*.json
-mlruns/
-hannibal.zip
 training_state*.json
+elo_ratings*.json
 logs/
+
+# Built by aiarena/build.py; written by tools/reward_probe.py
+hannibal.zip
+reward_probe.csv
+
+# Python and editor
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv
+.vscode/
