@@ -1,14 +1,17 @@
 """Train Hannibal from scratch, following the curriculum in train.toml.
 
 Each round plays one game against an opponent the current curriculum stage picks (see
-hannibal/curriculum.py); StarAgent trains with PPO during and after the game. Results
-feed the Elo ratings, the stage's promotion check and prioritized self-play. Each
-round's metrics, snapshots and promotions are logged to an alag run (see [logging] in
-train.toml; run `alag` to open the viewer). Press Ctrl+C to stop: the game in progress
-finishes, a checkpoint and the training state are saved, and the next run resumes
-from them, logging to the same alag run.
+hannibal/curriculum.py); StarAgent trains with PPO during and after the game. Several games
+are played at a time ([training] parallel_games), all training one network (see
+StarAgent.share_learner and hannibal/games.py). Results feed the Elo ratings, the
+stage's promotion check and prioritized self-play. Each round's metrics, snapshots and
+promotions are logged to an alag run (see [logging] in train.toml; run `alag` to open
+the viewer). Press Ctrl+C to stop: the games in progress finish, a checkpoint and the
+training state are saved, and the next run resumes from them, logging to the same alag
+run. Press it again to end the games at once.
 """
 
+import asyncio
 import base64
 import json
 import logging
@@ -17,18 +20,18 @@ import random
 import signal
 import tomllib
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 from alag import ALAG
-from sc2 import maps as sc2_maps
 from sc2.data import AIBuild, Difficulty, Race, Result
-from sc2.main import run_game
 from sc2.player import Bot, Computer
 
 from hannibal.agent import ARCH_VERSION, StarAgent
-from hannibal.curriculum import LADDER_MAPS, Curriculum, Matchup
+from hannibal.curriculum import LADDER_MAPS, Curriculum, Matchup, Stage
 from hannibal.evaluation import evaluate_agent, plot_radar_chart, update_elo
+from hannibal.games import allow_concurrent_games, kill_all_games, play_game
 from hannibal.scaffold import ACTION_IDS
 from opponents import SCRIPTED_BOTS
 from opponents.terran.noop_bot import NoopBot
@@ -110,9 +113,15 @@ AI_BUILDS = {
 should_stop = False
 
 def signal_handler(signum, frame):
+    """First Ctrl+C: finish the games in progress, then save and stop. Second: end the
+    games now and quit, without saving what they played."""
     del signum, frame
     global should_stop
-    logger.warning("Received Ctrl+C, finishing current round then stopping...")
+    if should_stop:
+        logger.warning("Second Ctrl+C: ending the games now")
+        kill_all_games()
+        raise KeyboardInterrupt
+    logger.warning("Received Ctrl+C, finishing the games in progress then stopping (Ctrl+C again to quit now)...")
     should_stop = True
 
 def _save_elo_ratings(elo_ratings):
@@ -213,6 +222,7 @@ def _save_training_state(
     checkpoint_path,
     curriculum,
     alag_experiment,
+    milestones,
 ):
     state = {
         "round_num": round_num,
@@ -225,6 +235,7 @@ def _save_training_state(
         "checkpoint_path": str(checkpoint_path) if checkpoint_path else None,
         "curriculum": curriculum.state_dict(),
         "alag_experiment": alag_experiment,
+        "milestones": sorted(milestones),
     }
     with TRAINING_STATE_PATH.open("w") as f:
         json.dump(state, f, indent=2, sort_keys=True)
@@ -267,7 +278,30 @@ def _stage_maps(curriculum):
     return result
 
 
-def _make_opponent(matchup: Matchup, scipio_agent: StarAgent, scipio: Bot):
+@dataclass
+class Slot:
+    """One of the games played at a time: a Hannibal that shares the learner's network,
+    with its own rollout buffer and LSTM state, and a Scipio for self-play, made the
+    first time a self-play game needs it."""
+
+    index: int
+    agent: StarAgent
+    bot: Bot
+    scipio: Bot | None = None
+
+
+@dataclass
+class Game:
+    """What a slot's game was started with, for when it ends."""
+
+    matchup: Matchup
+    map_name: str
+    stage_index: int
+    hannibal_elo: float
+    opponent_elo: float
+
+
+def _make_opponent(matchup: Matchup, slot: Slot):
     spec = matchup.spec
     if spec.kind == "passive":
         return Bot(RACES[matchup.race], NoopBot(), name="Passive")
@@ -279,20 +313,22 @@ def _make_opponent(matchup: Matchup, scipio_agent: StarAgent, scipio: Bot):
         race, bot_class = SCRIPTED_BOTS[matchup.bot]
         return Bot(race, bot_class(), name=matchup.bot)
     assert matchup.checkpoint is not None
+    if slot.scipio is None:
+        scipio_agent = StarAgent(train_mode=False, name="Scipio", compile_model=True)
+        slot.scipio = Bot(Race.Zerg, scipio_agent, name="Scipio")
+    scipio_agent = slot.scipio.ai
+    assert isinstance(scipio_agent, StarAgent)
     scipio_agent.load_checkpoint(CHKPT_DIR / matchup.checkpoint, load_optimizer=False, load_scheduler=False)
-    return scipio
+    return slot.scipio
 
 
-def _play_game(map_name, players, time_limit_seconds):
+async def _play_game(map_name, players, time_limit_seconds):
     """Hannibal's score: 1 win, 0.5 tie or timeout, 0 loss; None if the game crashed."""
     try:
-        results = run_game(
-            sc2_maps.get(map_name), players, realtime=False, game_time_limit=time_limit_seconds
-        )
+        result = await play_game(map_name, players, time_limit_seconds)
     except Exception:
-        logger.exception("run_game failed; this game is not counted")
+        logger.exception("The game failed; it is not counted")
         return None
-    result = results[0] if isinstance(results, list) else results
     if result == Result.Victory:
         return 1.0
     if result == Result.Defeat:
@@ -352,6 +388,52 @@ def _round_metrics(round_num, metrics, scores, agent_stats, stats, hannibal_elo,
     return values
 
 
+# Which way is better, for the viewer's results table (alag guesses only names like loss).
+METRIC_GOALS = {
+    "game/win_rate": "max",
+    "game/win_rate_last_20": "max",
+    "game/elo_rating": "max",
+    "curriculum/stage": "max",
+    "curriculum/gate_win_rate": "max",
+    "env/final_potential": "max",
+    "env/trade_balance": "max",
+    "ppo/explained_var": "max",
+    "ppo/value_loss": "min",
+}
+# Charts that read better together; the "win rate" one is the run's headline.
+METRIC_OVERLAYS = {
+    "win rate": ["game/win_rate_last_10", "game/win_rate_last_20", "curriculum/gate_win_rate"],
+    "results": ["game/win_rate", "game/loss_rate", "game/tie_rate"],
+    "self-play win rate": ["game/selfplay_win_rate_last_5", "game/selfplay_win_rate_last_10"],
+    "performance": [f"performance/{name}_score" for name in ("economic", "military", "macro", "production")],
+    "explained variance": ["ppo/explained_var", "ppo/explained_var_rollout"],
+    "PPO losses": ["ppo/policy_loss", "ppo/value_loss", "ppo/entropy"],
+}
+PINNED_CHARTS = ["win rate", "curriculum/stage", "game/elo_rating"]
+# training/round is the step itself; the totals repeat what the rates show.
+HIDDEN_CHARTS = ["training/round", "stats/total_wins", "stats/total_losses", "stats/total_ties"]
+# A view per question: is it winning, and is PPO healthy?
+METRIC_VIEWS = {
+    "progress": ["win rate", "curriculum/stage", "game/elo_rating", "self-play win rate",
+                 "env/final_potential", "env/trade_balance", "game/time"],
+    "learning": ["PPO losses", "explained variance", "ppo/approx_kl", "ppo/clip_frac",
+                 "ppo/grad_norm", "ppo/learning_rate", "curriculum/gamma", "curriculum/ent_coef"],
+}
+
+
+def _set_up_layout(tracker):
+    """The group's chart layout in the viewer. alag keeps it per group and replaces
+    entries of the same name, so setting it on every start is harmless."""
+    for metric, direction in METRIC_GOALS.items():
+        tracker.goal(metric, direction)
+    for name, metrics in METRIC_OVERLAYS.items():
+        tracker.overlay(name, *metrics, normalize=name == "PPO losses")
+    for name, charts in METRIC_VIEWS.items():
+        tracker.view(name, *charts)
+    tracker.pin(*PINNED_CHARTS)
+    tracker.hide(*HIDDEN_CHARTS)
+
+
 def _open_tracker(config, state, agent, rounds):
     """The alag run this training line logs to, one step per round.
 
@@ -378,190 +460,299 @@ def _open_tracker(config, state, agent, rounds):
     )
     if resumed is not None:
         tracker.add_config(run_config)  # a resumed run keeps its first config otherwise
+    _set_up_layout(tracker)
     return tracker
+
+
+class Trainer:
+    """The training line: ratings, results, curriculum, snapshots and the alag run, kept
+    across the games played at a time. start_game and finish_game run between awaits, so
+    one game's bookkeeping never interleaves with another's."""
+
+    def __init__(self, config):
+        training = config.get("training", {})
+        self.rounds = int(training.get("rounds", 3000))
+        self.save_every = max(1, int(training.get("save_every", 10)))
+        self.parallel_games = int(training.get("parallel_games", 1))
+        if self.parallel_games < 1:
+            raise ValueError(f"{TRAIN_CONFIG_PATH.name}, [training]: parallel_games must be at least 1")
+        self.curriculum = Curriculum.from_config(config, scripted_bots=SCRIPTED_BOTS, action_names=ACTION_IDS)
+        self.stage_maps = _stage_maps(self.curriculum)
+
+        CHKPT_DIR.mkdir(parents=True, exist_ok=True)
+        state = _load_training_state() or {}
+        self.v = int(state.get("version", 1))
+        self.elo_ratings = state.get("elo_ratings") or _load_elo_ratings()
+        self.recent_results = _load_recent_windows(state.get("recent_results"), RECENT_WINRATE_WINDOWS)
+        self.recent_selfplay_results = _load_recent_windows(
+            state.get("recent_selfplay_results"), RECENT_SELFPLAY_WINDOWS
+        )
+        self.stats = state.get("stats") or {"wins": 0, "ties": 0, "losses": 0}
+        self.rng = random.Random()
+        if state.get("rng_state"):
+            self.rng.setstate(_deserialize_rng_state(state["rng_state"]))
+        self.round_num = int(state.get("round_num", 0))
+        if state.get("curriculum"):
+            self.curriculum.load_state_dict(state["curriculum"])
+        # Firsts already marked on the charts ("played:<opponent>", "beat:<opponent>").
+        self.milestones = set(state.get("milestones", []))
+
+        self.learner = StarAgent(
+            train_mode=True,
+            name="Hannibal",
+            use_critic=True,
+            normalize_returns=True,
+            compile_model=True,
+        )
+        self._load_or_start_checkpoint(state)
+        # Every slot plays with the learner's network; slot 0 is the learner itself.
+        self.slots = [Slot(0, self.learner, Bot(Race.Zerg, self.learner, name="Hannibal"))]
+        for index in range(1, self.parallel_games):
+            actor = StarAgent(train_mode=True, name="Hannibal", use_critic=True, normalize_returns=True)
+            actor.share_learner(self.learner)
+            self.slots.append(Slot(index, actor, Bot(Race.Zerg, actor, name="Hannibal")))
+        self.hannibal_name = "Hannibal"
+        self.elo_ratings.setdefault(self.hannibal_name, ELO_INITIAL)
+        logger.info(
+            f"Curriculum stage {self.curriculum.stage_index + 1}/{len(self.curriculum.stages)}: "
+            f"{self.curriculum.stage.name} ({self.curriculum.games_in_stage} games played in it); "
+            f"{self.parallel_games} game(s) at a time"
+        )
+
+        self.tracker = _open_tracker(config, state, self.learner, self.rounds)
+        self.tracker.tag(self.curriculum.stage.name)  # the run's tags list the stages it has reached
+        self.tracker.event(
+            "resumed" if state else "started",
+            step=self.round_num,
+            checkpoint=self.current_checkpoint.name,
+            stage=self.curriculum.stage.name,
+            parallel_games=self.parallel_games,
+        )
+        logger.info(f"Logging to {self.tracker.path}")
+        self.games_started = 0
+        self.last_snapshot_round = self.round_num
+
+    def _load_or_start_checkpoint(self, state):
+        checkpoint_paths = _find_checkpoints()
+        # Never overwrite a snapshot: the next one is numbered after the highest on disk.
+        self.v = max([self.v] + [_checkpoint_version(path) or 0 for path in checkpoint_paths])
+        current = Path(state["checkpoint_path"]) if state.get("checkpoint_path") else None
+        if current is not None and not current.exists():
+            logger.warning(f"Saved checkpoint {current} is missing; using the latest snapshot")
+            current = None
+        if current is None and checkpoint_paths:
+            current = checkpoint_paths[-1]
+        if current is not None:
+            self.learner.load_checkpoint(current, load_optimizer=True, load_scheduler=True)
+            logger.info(f"Resuming from {current.name}")
+        else:
+            current = CHKPT_DIR / f"hannibal_v{self.v}.pt"
+            self.learner.save_checkpoint(current)
+            checkpoint_paths = [current]
+            logger.info("Starting from scratch")
+        self.current_checkpoint = current
+        # Self-play pool: snapshots still on disk; a fresh run starts with every snapshot.
+        self.curriculum.snapshots = [
+            name for name in self.curriculum.snapshots if (CHKPT_DIR / name).exists()
+        ]
+        if not self.curriculum.snapshots:
+            for path in checkpoint_paths:
+                self.curriculum.add_snapshot(path.name)
+
+    async def run(self):
+        await asyncio.gather(*(self._play_games(slot) for slot in self.slots))
+        if self.round_num >= self.rounds:
+            self.tracker.event("finished", step=self.round_num, stage=self.curriculum.stage.name,
+                               elo=round(self.elo_ratings[self.hannibal_name], 1))
+        if should_stop:
+            if self.last_snapshot_round != self.round_num:
+                self._save_snapshot()
+                self._save_state()
+            self.tracker.event("stopped", step=self.round_num, checkpoint=self.current_checkpoint.name)
+            logger.info("Paused training and saved checkpoint.")
+        final_checkpoint = CHKPT_DIR / "hannibal_final.pt"
+        self.learner.save_checkpoint(final_checkpoint)
+        self.tracker.checkpoint(final_checkpoint)
+        self.tracker.close()
+
+    async def _play_games(self, slot: Slot):
+        """One slot's games, one after another, until the rounds are played or Ctrl+C."""
+        if slot.index:
+            # Start the slots a few seconds apart, so their PPO updates and game ends
+            # don't keep falling on the same moment.
+            await asyncio.sleep(5 * slot.index)
+        while not should_stop and self.round_num + self.games_started < self.rounds:
+            self.games_started += 1
+            game = self.start_game(slot)
+            players = [slot.bot, _make_opponent(game.matchup, slot)]
+            stage = self.curriculum.stages[game.stage_index]
+            result = await _play_game(game.map_name, players, stage.time_limit_minutes * 60)
+            self.games_started -= 1
+            self.finish_game(slot, game, result)
+
+    def start_game(self, slot: Slot) -> Game:
+        stage = self.curriculum.stage
+        slot.agent.set_round_number(self.round_num + 1)
+        slot.agent.apply_curriculum(
+            shaping_scale=stage.shaping_scale,
+            ent_coef=stage.ent_coef,
+            locked_actions=stage.locked_actions,
+            gamma=stage.gamma,
+        )
+        matchup = self.curriculum.sample(self.rng)
+        map_name = self.rng.choice(self.stage_maps[stage.name])
+        game = Game(
+            matchup=matchup,
+            map_name=map_name,
+            stage_index=self.curriculum.stage_index,
+            hannibal_elo=self.elo_ratings.get(self.hannibal_name, ELO_INITIAL),
+            opponent_elo=self.elo_ratings.get(matchup.name, ELO_INITIAL),
+        )
+        logger.info(
+            f"Slot {slot.index + 1}: [{stage.name}] hannibal vs {matchup.name} on {map_name} "
+            f"(ELO: {game.hannibal_elo:.0f} vs {game.opponent_elo:.0f})"
+        )
+        return game
+
+    def finish_game(self, slot: Slot, game: Game, result: float | None):
+        # Rounds are numbered as games end, so the alag steps keep increasing.
+        self.round_num += 1
+        round_num = self.round_num
+        agent = slot.agent
+        if result is None:
+            # Drop the unfinished episode so its steps are not joined to the next game's.
+            agent.rollout_buffer.reset()
+            agent_stats = agent.pop_stats()  # PPO updates made before the crash
+            if agent_stats:
+                self.tracker.log(agent_stats, step=round_num)
+            self.tracker.event("game crashed", step=round_num, opponent=game.matchup.name, map=game.map_name)
+            self._save_state()
+            return
+        stage = self.curriculum.stages[game.stage_index]
+        logger.info(f"Round {round_num}/{self.rounds}, slot {slot.index + 1} vs {game.matchup.name}: {result}")
+
+        # Ratings move from where they are now; other games may have moved them since
+        # this one started.
+        hannibal_elo = self.elo_ratings.get(self.hannibal_name, ELO_INITIAL)
+        opponent_elo = self.elo_ratings.get(game.matchup.name, ELO_INITIAL)
+        self.elo_ratings[self.hannibal_name] = update_elo(hannibal_elo, opponent_elo, result)
+        self.elo_ratings[game.matchup.name] = update_elo(opponent_elo, hannibal_elo, 1 - result)
+        if result == 1:
+            self.stats["wins"] += 1
+        elif result == 0:
+            self.stats["losses"] += 1
+        else:
+            self.stats["ties"] += 1
+        _update_recent_windows(self.recent_results, result)
+        if game.matchup.spec.kind == "self":
+            _update_recent_windows(self.recent_selfplay_results, result)
+        self._mark_firsts(game, result, round_num)
+
+        # A game started before a promotion was played under the old stage's settings
+        # and opponents: it doesn't count toward the new stage.
+        promoted = False
+        if game.stage_index == self.curriculum.stage_index:
+            promoted = self.curriculum.record(game.matchup, result)
+        else:
+            self.tracker.text(
+                f"Round {round_num}: a {stage.name} game vs {game.matchup.name} ended after the "
+                f"promotion to {self.curriculum.stage.name}; it doesn't count toward the new stage",
+                step=round_num,
+            )
+        if promoted:
+            self._report_promotion(stage, round_num)
+
+        metrics = agent.get_performance_metrics()
+        scores = evaluate_agent(metrics)
+        logger.info(f"Performance: {scores}")
+        self.tracker.log(_round_metrics(
+            round_num, metrics, scores, agent.pop_stats(), self.stats, self.elo_ratings[self.hannibal_name],
+            self.recent_results, self.recent_selfplay_results, self.curriculum, game.stage_index,
+            gamma=agent.gamma,
+        ), step=round_num)
+        figure = plot_radar_chart(scores)
+        self.tracker.log_image("performance/radar", figure, step=round_num)
+        plt.close(figure)
+
+        # Snapshots double as self-play opponents. One is also saved when a stage is
+        # passed (its graduate joins the pool); run() saves one before stopping.
+        if round_num % self.save_every == 0 or promoted:
+            self._save_snapshot()
+        self._save_state()
+
+    def _mark_firsts(self, game: Game, result: float, round_num: int):
+        """Events for the first game against an opponent and the first win over it.
+        Snapshots count as one opponent, "self-play"; each is beaten only once anyway."""
+        opponent = "self-play" if game.matchup.spec.kind == "self" else game.matchup.name
+        details = {"opponent": opponent, "map": game.map_name, "stage": self.curriculum.stages[game.stage_index].name}
+        if f"played:{opponent}" not in self.milestones:
+            self.milestones.add(f"played:{opponent}")
+            self.tracker.event("first game vs", step=round_num, result=result, **details)
+        if result == 1 and f"beat:{opponent}" not in self.milestones:
+            self.milestones.add(f"beat:{opponent}")
+            self.tracker.event("first win vs", step=round_num, **details)
+            logger.info(f"First win against {opponent}")
+
+    def _report_promotion(self, passed: Stage, round_num: int):
+        stage = self.curriculum.stage
+        logger.info(
+            f"Passed stage {passed.name!r}; moving to stage {self.curriculum.stage_index + 1}/"
+            f"{len(self.curriculum.stages)}: {stage.name!r}"
+        )
+        unlocked = sorted(set(passed.locked_actions) - set(stage.locked_actions))
+        self.tracker.event(
+            "promoted",
+            step=round_num,
+            passed=passed.name,
+            stage=stage.name,
+            games_taken=self.curriculum.last_promotion.get("games"),
+            gate_win_rate=self.curriculum.last_promotion.get("gate_win_rate"),
+            shaping_scale=stage.shaping_scale,
+            ent_coef=stage.ent_coef,
+            gamma=stage.gamma,
+            time_limit_minutes=stage.time_limit_minutes,
+            unlocked_actions=unlocked,
+        )
+        self.tracker.tag(stage.name)
+
+    def _save_snapshot(self):
+        self.v += 1
+        self.current_checkpoint = CHKPT_DIR / f"hannibal_v{self.v}.pt"
+        self.learner.save_checkpoint(self.current_checkpoint)
+        self.elo_ratings[self.current_checkpoint.name] = self.elo_ratings[self.hannibal_name]
+        self.curriculum.add_snapshot(self.current_checkpoint.name)
+        snapshot_scores = {"version": self.v, "elo": round(self.elo_ratings[self.hannibal_name], 1)}
+        selfplay_recent = self.recent_selfplay_results.get(SELFPLAY_SAVE_WINDOW)
+        if selfplay_recent and len(selfplay_recent) >= SELFPLAY_SAVE_WINDOW:
+            snapshot_scores["selfplay_win_rate"] = _win_rate_from_results(selfplay_recent)
+        self.tracker.checkpoint(self.current_checkpoint, step=self.round_num, **snapshot_scores)
+        _save_elo_ratings(self.elo_ratings)
+        self.last_snapshot_round = self.round_num
+
+    def _save_state(self):
+        _save_training_state(
+            round_num=self.round_num,
+            v=self.v,
+            stats=self.stats,
+            elo_ratings=self.elo_ratings,
+            recent_results=self.recent_results,
+            recent_selfplay_results=self.recent_selfplay_results,
+            rng=self.rng,
+            checkpoint_path=self.current_checkpoint,
+            curriculum=self.curriculum,
+            alag_experiment=self.tracker.experiment,
+            milestones=self.milestones,
+        )
 
 
 def main():
     global should_stop
 
     should_stop = False
-    config = _load_config()
-    training = config.get("training", {})
-    rounds = int(training.get("rounds", 3000))
-    save_every = max(1, int(training.get("save_every", 10)))
-    curriculum = Curriculum.from_config(config, scripted_bots=SCRIPTED_BOTS, action_names=ACTION_IDS)
-    stage_maps = _stage_maps(curriculum)
-
-    CHKPT_DIR.mkdir(parents=True, exist_ok=True)
+    allow_concurrent_games()
+    trainer = Trainer(_load_config())
     signal.signal(signal.SIGINT, signal_handler)
-
-    state = _load_training_state() or {}
-    v = int(state.get("version", 1))
-    elo_ratings = state.get("elo_ratings") or _load_elo_ratings()
-    recent_results = _load_recent_windows(state.get("recent_results"), RECENT_WINRATE_WINDOWS)
-    recent_selfplay_results = _load_recent_windows(
-        state.get("recent_selfplay_results"), RECENT_SELFPLAY_WINDOWS
-    )
-    stats = state.get("stats") or {"wins": 0, "ties": 0, "losses": 0}
-    rng = random.Random()
-    if state.get("rng_state"):
-        rng.setstate(_deserialize_rng_state(state["rng_state"]))
-    round_num = int(state.get("round_num", 0))
-    if state.get("curriculum"):
-        curriculum.load_state_dict(state["curriculum"])
-
-    hannibal_agent = StarAgent(
-        train_mode=True,
-        name="Hannibal",
-        use_critic=True,
-        normalize_returns=True,
-        compile_model=True,
-    )
-    hannibal = Bot(Race.Zerg, hannibal_agent, name="Hannibal")
-
-    checkpoint_paths = _find_checkpoints()
-    # Never overwrite a snapshot: the next one is numbered after the highest on disk.
-    v = max([v] + [_checkpoint_version(path) or 0 for path in checkpoint_paths])
-    current_checkpoint = Path(state["checkpoint_path"]) if state.get("checkpoint_path") else None
-    if current_checkpoint is not None and not current_checkpoint.exists():
-        logger.warning(f"Saved checkpoint {current_checkpoint} is missing; using the latest snapshot")
-        current_checkpoint = None
-    if current_checkpoint is None and checkpoint_paths:
-        current_checkpoint = checkpoint_paths[-1]
-    if current_checkpoint is not None:
-        hannibal_agent.load_checkpoint(current_checkpoint, load_optimizer=True, load_scheduler=True)
-        logger.info(f"Resuming from {current_checkpoint.name}")
-    else:
-        current_checkpoint = CHKPT_DIR / f"hannibal_v{v}.pt"
-        hannibal_agent.save_checkpoint(current_checkpoint)
-        checkpoint_paths = [current_checkpoint]
-        logger.info("Starting from scratch")
-
-    # Self-play pool: snapshots still on disk; a fresh run starts with every snapshot.
-    curriculum.snapshots = [name for name in curriculum.snapshots if (CHKPT_DIR / name).exists()]
-    if not curriculum.snapshots:
-        for path in checkpoint_paths:
-            curriculum.add_snapshot(path.name)
-    elo_ratings.setdefault(hannibal.name, ELO_INITIAL)
-    logger.info(
-        f"Curriculum stage {curriculum.stage_index + 1}/{len(curriculum.stages)}: "
-        f"{curriculum.stage.name} ({curriculum.games_in_stage} games played in it)"
-    )
-
-    scipio_agent = StarAgent(
-        train_mode=False,
-        name="Scipio",
-        compile_model=True,
-    )
-    scipio = Bot(Race.Zerg, scipio_agent, name="Scipio")
-
-    tracker = _open_tracker(config, state, hannibal_agent, rounds)
-    tracker.tag(curriculum.stage.name)  # the run's tags list the stages it has reached
-    logger.info(f"Logging to {tracker.path}")
-
-    start_round = round_num + 1
-    for round_num in range(start_round, rounds + 1):
-        if should_stop:
-            logger.info("Stopping after current round completes.")
-            break
-
-        stage_index = curriculum.stage_index
-        stage = curriculum.stage
-        hannibal_agent.set_round_number(round_num)
-        hannibal_agent.apply_curriculum(
-            shaping_scale=stage.shaping_scale,
-            ent_coef=stage.ent_coef,
-            locked_actions=stage.locked_actions,
-            gamma=stage.gamma,
-        )
-        matchup = curriculum.sample(rng)
-        map_name = rng.choice(stage_maps[stage.name])
-        opponent = _make_opponent(matchup, scipio_agent, scipio)
-
-        hannibal_elo = elo_ratings.get(hannibal.name, ELO_INITIAL)
-        opponent_elo = elo_ratings.get(matchup.name, ELO_INITIAL)
-        logger.info(
-            f"Round {round_num}/{rounds} [{stage.name}] hannibal vs {matchup.name} on {map_name} "
-            f"(ELO: {hannibal_elo:.0f} vs {opponent_elo:.0f})"
-        )
-        result = _play_game(map_name, [hannibal, opponent], stage.time_limit_minutes * 60)
-        if result is None:
-            # Drop the unfinished episode so its steps are not joined to the next game's.
-            hannibal_agent.rollout_buffer.reset()
-            agent_stats = hannibal_agent.pop_stats()  # PPO updates made before the crash
-            if agent_stats:
-                tracker.log(agent_stats, step=round_num)
-            tracker.event("game crashed", step=round_num, opponent=matchup.name, map=map_name)
-            continue
-        logger.info(f"Result: {result}")
-
-        elo_ratings[hannibal.name] = update_elo(hannibal_elo, opponent_elo, result)
-        elo_ratings[matchup.name] = update_elo(opponent_elo, hannibal_elo, 1 - result)
-        if result == 1:
-            stats["wins"] += 1
-        elif result == 0:
-            stats["losses"] += 1
-        else:
-            stats["ties"] += 1
-        _update_recent_windows(recent_results, result)
-        if matchup.spec.kind == "self":
-            _update_recent_windows(recent_selfplay_results, result)
-
-        promoted = curriculum.record(matchup, result)
-        if promoted:
-            logger.info(
-                f"Passed stage {stage.name!r}; moving to stage {curriculum.stage_index + 1}/"
-                f"{len(curriculum.stages)}: {curriculum.stage.name!r}"
-            )
-            tracker.event("promoted", step=round_num, passed=stage.name, stage=curriculum.stage.name)
-            tracker.tag(curriculum.stage.name)
-
-        metrics = hannibal_agent.get_performance_metrics()
-        scores = evaluate_agent(metrics)
-        logger.info(f"Performance: {scores}")
-        tracker.log(_round_metrics(
-            round_num, metrics, scores, hannibal_agent.pop_stats(), stats, elo_ratings[hannibal.name],
-            recent_results, recent_selfplay_results, curriculum, stage_index, gamma=hannibal_agent.gamma,
-        ), step=round_num)
-        figure = plot_radar_chart(scores)
-        tracker.log_image("performance/radar", figure, step=round_num)
-        plt.close(figure)
-
-        # Snapshots double as self-play opponents. One is also saved when a stage is
-        # passed (its graduate joins the pool) and before stopping.
-        if round_num % save_every == 0 or promoted or should_stop:
-            v += 1
-            current_checkpoint = CHKPT_DIR / f"hannibal_v{v}.pt"
-            hannibal_agent.save_checkpoint(current_checkpoint)
-            elo_ratings[current_checkpoint.name] = elo_ratings[hannibal.name]
-            curriculum.add_snapshot(current_checkpoint.name)
-            snapshot_scores = {"version": v, "elo": round(elo_ratings[hannibal.name], 1)}
-            selfplay_recent = recent_selfplay_results.get(SELFPLAY_SAVE_WINDOW)
-            if selfplay_recent and len(selfplay_recent) >= SELFPLAY_SAVE_WINDOW:
-                snapshot_scores["selfplay_win_rate"] = _win_rate_from_results(selfplay_recent)
-            tracker.checkpoint(current_checkpoint, step=round_num, **snapshot_scores)
-            _save_elo_ratings(elo_ratings)
-
-        _save_training_state(
-            round_num=round_num,
-            v=v,
-            stats=stats,
-            elo_ratings=elo_ratings,
-            recent_results=recent_results,
-            recent_selfplay_results=recent_selfplay_results,
-            rng=rng,
-            checkpoint_path=current_checkpoint,
-            curriculum=curriculum,
-            alag_experiment=tracker.experiment,
-        )
-        if should_stop:
-            logger.info("Paused training and saved checkpoint.")
-            break
-
-    final_checkpoint = CHKPT_DIR / "hannibal_final.pt"
-    hannibal_agent.save_checkpoint(final_checkpoint)
-    tracker.checkpoint(final_checkpoint)
-    tracker.close()
+    asyncio.run(trainer.run())
 
 
 if __name__ == "__main__":

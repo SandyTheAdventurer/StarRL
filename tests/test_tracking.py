@@ -63,3 +63,73 @@ def test_the_run_config_records_the_agent_and_current_settings(tmp_path):
 def test_an_unknown_logging_setting_is_refused(tmp_path):
     with pytest.raises(ValueError, match="stall_after"):
         open_tracker(tmp_path, {}, stall_after=5)
+
+
+class FakeTracker:
+    def __init__(self):
+        self.events = []
+        self.texts = []
+        self.tags = []
+
+    def event(self, name, step=None, **details):
+        self.events.append((name, step, details))
+
+    def text(self, message, step=None):
+        self.texts.append((step, message))
+
+    def tag(self, *tags):
+        self.tags.extend(tags)
+
+
+def make_trainer(milestones=()):
+    """A Trainer with only what its event reporting reads: the real curriculum from
+    train.toml and a FakeTracker."""
+    trainer = train.Trainer.__new__(train.Trainer)
+    trainer.curriculum = train.Curriculum.from_config(
+        train._load_config(), scripted_bots=train.SCRIPTED_BOTS, action_names=train.ACTION_IDS
+    )
+    trainer.tracker = FakeTracker()
+    trainer.milestones = set(milestones)
+    return trainer
+
+
+def first_blood_game(trainer):
+    """A game against first_blood's only opponent, Passive."""
+    matchup = trainer.curriculum.sample(train.random.Random(0))
+    assert matchup.name == "Passive"
+    return train.Game(matchup=matchup, map_name="Simple64", stage_index=0, hannibal_elo=1200,
+                      opponent_elo=1200)
+
+
+def test_firsts_are_marked_once_and_survive_a_resume():
+    trainer = make_trainer()
+    first = first_blood_game(trainer)
+    trainer._mark_firsts(first, 0.0, round_num=1)
+    trainer._mark_firsts(first, 1.0, round_num=2)
+    trainer._mark_firsts(first, 1.0, round_num=3)
+    assert [(name, step) for name, step, _ in trainer.tracker.events] == [
+        ("first game vs", 1), ("first win vs", 2),
+    ]
+    assert trainer.tracker.events[1][2] == {"opponent": "Passive", "map": "Simple64", "stage": "first_blood"}
+
+    resumed = make_trainer(trainer.milestones)   # the training state keeps the milestones
+    resumed._mark_firsts(first, 1.0, round_num=4)
+    assert resumed.tracker.events == []
+
+
+def test_a_promotion_reports_how_and_what_changes():
+    trainer = make_trainer()
+    curriculum = trainer.curriculum
+    passed = curriculum.stage
+    rng = train.random.Random(0)
+    while curriculum.stage is passed:
+        curriculum.record(curriculum.sample(rng), 1.0)
+    trainer._report_promotion(passed, round_num=12)
+    name, step, details = trainer.tracker.events[0]
+    assert (name, step) == ("promoted", 12)
+    assert details["passed"] == passed.name and details["stage"] == curriculum.stage.name
+    assert details["games_taken"] >= passed.promote_min_games
+    assert details["gate_win_rate"] == 1.0
+    assert details["unlocked_actions"] == sorted(set(passed.locked_actions) - set(curriculum.stage.locked_actions))
+    assert details["gamma"] == curriculum.stage.gamma
+    assert trainer.tracker.tags == [curriculum.stage.name]

@@ -129,6 +129,7 @@ def test_promotion_needs_a_full_window_at_the_win_rate():
     assert curriculum.stage.name == "final"
     assert curriculum.games_in_stage == 0
     assert curriculum.gate_win_rate() is None
+    assert curriculum.last_promotion == {"games": 4, "gate_win_rate": 1.0}   # for the "promoted" event
 
 
 def test_window_slides_over_old_losses():

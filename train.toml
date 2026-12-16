@@ -43,6 +43,9 @@
 [training]
 rounds = 3000       # games in total, counted across restarts
 save_every = 10     # save a snapshot every N games; snapshots are the self-play opponents
+parallel_games = 3  # games played at a time, all training one network. Each game is an
+                    # SC2 process of about 1 GB; while one game's bot thinks, the others
+                    # simulate. 1 plays them one after another.
 
 [pfsp]
 weighting = "hard"  # weight per snapshot, p = chance we beat it: "hard" (1 - p)^2,

@@ -135,6 +135,7 @@ class Curriculum:
         self._gate_results: deque[float] = deque(maxlen=self.stage.promote_window)
         self.snapshots: list[str] = []                    # self-play pool, oldest first
         self.records: dict[str, tuple[float, float]] = {}  # name -> (decayed score, decayed games)
+        self.last_promotion: dict[str, float] = {}
 
     # ── Construction ─────────────────────────────────────────────────────────
 
@@ -294,6 +295,8 @@ class Curriculum:
         rate = self.gate_win_rate()
         if rate is None or rate < stage.promote_win_rate:
             return False
+        # How the stage was passed, for the trainer to report: _enter_stage resets both.
+        self.last_promotion = {"games": self.games_in_stage, "gate_win_rate": rate}
         self._enter_stage(self.stage_index + 1)
         return True
 

@@ -7,6 +7,7 @@ head for the action's continuous parameters, and the critic. Scaffold, the base
 class, turns the chosen action into game commands and computes the reward.
 """
 
+from dataclasses import dataclass
 from itertools import chain
 
 import numpy as np
@@ -54,6 +55,18 @@ ARCH_VERSION = 2
 N_POLICY_PARAMS = 2
 
 # Modules saved in a checkpoint, by checkpoint key.
+@dataclass
+class _LearnerCounters:
+    ppo_updates_total: int = 0
+    warmup_completed: bool = False
+
+
+# What StarAgent.share_learner shares besides the CHECKPOINT_MODULES.
+_LEARNER_ATTRIBUTES = (
+    "params", "optimizer", "scheduler", "scaler", "return_rms", "_learner", "_base_lr",
+    "lr_warmup_steps", "lr_schedule",
+)
+
 CHECKPOINT_MODULES = (
     "image_extractor", "resource_extractor", "entity_extractor", "fusion_norm", "lstm",
     "mlp", "factorized_action_head", "target_head", "param_head", "critic",
@@ -160,7 +173,7 @@ class StarAgent(Scaffold):
         # (action, succeeded) of the last step, whose reward the next observation settles.
         self._last_action: tuple[int, bool] | None = None
         self.scaler = GradScaler(self.device, enabled=self.use_amp)
-        self._ppo_updates_total = 0
+        self._learner = _LearnerCounters()   # shared with actors: see share_learner()
         self._ppo_updates_in_episode = 0
         self.use_critic = bool(use_critic)
         self.normalize_returns = normalize_returns
@@ -317,8 +330,41 @@ class StarAgent(Scaffold):
             self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
                 self.optimizer, T_max=2000, eta_min=lr / 10
             )
-        self._warmup_completed = False
         self.round_number = 0
+
+    # The counters live in _learner so that actors sharing this agent's network (see
+    # share_learner) count PPO updates and the LR warmup together.
+    @property
+    def _ppo_updates_total(self) -> int:
+        return self._learner.ppo_updates_total
+
+    @_ppo_updates_total.setter
+    def _ppo_updates_total(self, value: int):
+        self._learner.ppo_updates_total = value
+
+    @property
+    def _warmup_completed(self) -> bool:
+        return self._learner.warmup_completed
+
+    @_warmup_completed.setter
+    def _warmup_completed(self, value: bool):
+        self._learner.warmup_completed = value
+
+    def share_learner(self, learner: "StarAgent"):
+        """Play with and train learner's network, for running games in parallel.
+
+        This agent drops its own network and uses learner's modules, optimizer, LR
+        scheduler, AMP scaler, return statistics and update counters, all by reference:
+        a PPO update by either changes both. What belongs to one game stays separate:
+        the rollout buffer, the LSTM state, the per-game stats and the curriculum
+        settings. Each agent runs a PPO update when its own buffer fills, so the other
+        agents' buffers hold steps of a slightly older policy, which PPO's importance
+        ratio accounts for. Load a checkpoint into learner before sharing it.
+        """
+        if not self.train_mode or not learner.train_mode:
+            raise ValueError("share_learner joins two training agents")
+        for name in (*CHECKPOINT_MODULES, *_LEARNER_ATTRIBUTES):
+            setattr(self, name, getattr(learner, name))
 
     def set_round_number(self, round_num: int):
         """Set the current training round number."""

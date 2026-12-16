@@ -22,6 +22,8 @@ game commands.
 
 **Training.** One round is one game. `train.py` asks the curriculum for an opponent and
 plays the game, updating the network with PPO every 2048 steps and when the game ends.
+Several games run at a time (three by default), each with its own rollout buffer, all
+training the same network.
 The reward is the game's result plus shaping, scaled down stage by stage so that winning
 becomes the goal. Potential-based shaping credits economy, army, tech and base safety as
 they grow, and each game pays it back at the end, so it speeds up learning without
@@ -79,9 +81,11 @@ Run everything from the repo root.
 python train.py
 ```
 
-`train.toml` sets the number of games, the curriculum stages and logging. Press Ctrl+C
-to stop: the current game finishes, then a checkpoint and the training state are saved,
-and the next run resumes from them. Output for model architecture 2:
+`train.toml` sets the number of games, how many run at a time, the curriculum stages
+and logging. Each game takes about 1 GB of RAM per SC2 process (two against a bot, one
+against the built-in AI), on top of about 3 GB for `train.py`. Press Ctrl+C to stop: the
+games in progress finish, then a checkpoint and the training state are saved, and the
+next run resumes from them. A second Ctrl+C ends the games at once. Output for model architecture 2:
 
 - `checkpoints/arch2/hannibal_v<N>.pt`: snapshots, which are also the self-play pool
 - `training_state_arch2.json`: the round, curriculum progress, recent results and the
