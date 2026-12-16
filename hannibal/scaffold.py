@@ -378,6 +378,7 @@ class Scaffold(BotAI):
         self.total_actions = 41
         self.unit_command_uses_self_do = True
 
+        # Weights of the shaped step reward (_potential and _shaped_reward).
         self._reward_weights = {
             # ── Potential terms (smooth, fire every step) ──────────────────
             "phi_workers":        0.03,
@@ -385,29 +386,17 @@ class Scaffold(BotAI):
             "phi_hatcheries":     0.30,
             "phi_income":         1.50,
             "phi_tech_level":     0.50,
+            # Base safety: 1 with no enemy unit near our townhalls, 0 with 30 or more.
+            "defense_kills":      0.50,
 
-            # ── Sparse event bonuses ────────────────────────────────────────
-            "enemy_unit_kills":           0.30,
-            "enemy_structures_destroyed": 0.80,
-            "damage_dealt":               0.02,
-            "expansion":                  1.00,
-            "defense_kills":              0.50,
-
-            # ── Tech progress / gas spend ─────────────────────────────────
+            # ── Damage dealt, tech progress, gas spent ─────────────────────
+            "damage_dealt":       0.02,
             "tech_progress":      0.75,
             "tech_structures":    0.20,
             "gas_spent":          0.002,
 
-            # ── Penalty terms ───────────────────────────────────────────────
-            "losses":             -0.10,
-            "worker_loss":        -0.15,
-            "supply_penalty":     -0.20,
-            "low_worker_penalty": -0.10,
+            # ── Penalty ─────────────────────────────────────────────────────
             "failed_action":      -0.02,
-
-            # ── Milestone bonuses (one-time) ────────────────────────────────
-            "worker_milestone_32": 0.50,
-            "worker_milestone_60": 1.00,
         }
         self._log_level = log_level
         self._min_attack_supply = float(min_attack_supply)
