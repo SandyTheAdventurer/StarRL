@@ -6,7 +6,8 @@ Settings are in reward_probe.toml next to this file. Run from the repo root:
     python -m tools.reward_probe
 
 The probe player is a bot file from opponents/ with Scaffold's reward attached, or an
-untrained StarAgent. With offline = true it prints made-up scenarios instead of playing.
+untrained StarAgent. With offline = true it scores made-up steps with Scaffold's reward
+instead of playing.
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from sc2.main import run_game
 from sc2.player import Bot, Computer
 
 from hannibal.agent import StarAgent
-from hannibal.scaffold import Scaffold
+from hannibal.scaffold import ACTION_IDS, Scaffold
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = Path(__file__).with_name("reward_probe.toml")
@@ -102,189 +103,82 @@ class CSVLogger:
             self._writer = None
 
 
-@dataclass
-class RewardSnapshot:
-    workers: float = 0.0
-    army: float = 0.0
-    minerals: float = 0.0
-    gas: float = 0.0
-    enemy_unit_kills: float = 0.0
-    enemy_structures_destroyed: float = 0.0
-    lost_army: float = 0.0
-    lost_workers: float = 0.0
-    hatcheries: float = 0.0
-    supply_used: float = 0.0
-    supply_cap: float = 0.0
-    game_time: float = 0.0
-    structures: float = 0.0
-    has_queen: bool = False
-    supply_left: float = 0.0
-    enemy_base_distance: float | None = None
-    idle_army: bool = False
+# One step's metrics in a one-base mid game: what Scaffold's reward reads (see
+# Scaffold._collect_metrics). Each offline scenario changes some of them in one step.
+BASELINE_METRICS = {
+    "workers": 20.0,
+    "supply_used": 30.0,          # 20 workers and 10 army supply
+    "hatcheries": 1.0,
+    "income_rate": 0.4,           # smoothed income, 1.0 at full saturation
+    "tech_level": 0.0,            # 0 hatchery tech, 1 Lair, 2 Hive
+    "tech_structures": 0.0,       # Lair, Hive, Spire, Greater Spire, Hydralisk Den, Infestation Pit
+    "spent_vespene": 0.0,
+    "total_damage_dealt": 0.0,
+    "enemy_near_base": 0.0,       # enemy units near our townhalls
+}
+
+# (name, changes to BASELINE_METRICS in one step, whether the chosen action succeeded,
+# the chosen action or -1 for none)
+OFFLINE_SCENARIOS = [
+    ("nothing changes", {}, True, -1),
+    ("+1 drone", {"workers": 1, "supply_used": 1}, True, -1),
+    ("+2 army supply", {"supply_used": 2}, True, -1),
+    ("4 drones lost", {"workers": -4, "supply_used": -4}, True, -1),
+    ("10 army supply lost", {"supply_used": -10}, True, -1),
+    ("new hatchery", {"hatcheries": 1}, True, -1),
+    ("income +0.1", {"income_rate": 0.1}, True, -1),
+    ("Lair finishes", {"tech_level": 1, "tech_structures": 1}, True, -1),
+    ("Hydralisk Den finishes", {"tech_structures": 1}, True, -1),
+    ("100 gas spent", {"spent_vespene": 100}, True, -1),
+    ("50 damage dealt", {"total_damage_dealt": 50}, True, -1),
+    ("10 enemy units at our base", {"enemy_near_base": 10}, True, -1),
+    ("the chosen action failed", {}, False, ACTION_IDS["expand"]),
+    ("500 damage dealt (clipped)", {"total_damage_dealt": 500}, True, -1),
+]
 
 
-def compute_reward(
-    current: RewardSnapshot,
-    previous: RewardSnapshot,
-    reward_weights: dict[str, float],
-    *,
-    action_succeeded: bool,
-    action_idx: int,
-    milestones: dict[str, bool],
-) -> float:
-    delta_workers = current.workers - previous.workers
-    delta_army = current.army - previous.army
-    delta_enemy_unit_kills = current.enemy_unit_kills - previous.enemy_unit_kills
-    delta_enemy_structures_destroyed = current.enemy_structures_destroyed - previous.enemy_structures_destroyed
-    delta_losses = current.lost_army - previous.lost_army
-    delta_worker_loss = current.lost_workers - previous.lost_workers
-    delta_hatcheries = current.hatcheries - previous.hatcheries
-    delta_structures = current.structures - previous.structures
-
-    reward = 0.0
-    reward += reward_weights.get("workers", 0.0) * delta_workers
-    reward += reward_weights.get("army", 0.0) * delta_army
-    reward += reward_weights.get("losses", 0.0) * delta_losses
-    reward += reward_weights.get("worker_loss", 0.0) * delta_worker_loss
-    reward += reward_weights.get("enemy_unit_kills", 0.0) * delta_enemy_unit_kills
-    reward += reward_weights.get("enemy_structures_destroyed", 0.0) * delta_enemy_structures_destroyed
-    reward += reward_weights.get("expansion", 0.0) * delta_hatcheries
-
-    if action_succeeded:
-        reward += reward_weights.get("success", 0.0)
-
-    if current.has_queen:
-        reward += reward_weights.get("queen_exists", 0.0)
-
-    ideal_workers = current.hatcheries * 16
-    saturation_gap = abs(current.workers - ideal_workers)
-    if ideal_workers > 0:
-        saturation_penalty = saturation_gap / float(max(1.0, ideal_workers))
-    else:
-        saturation_penalty = saturation_gap
-    reward -= reward_weights.get("worker_saturation", 0.0) * saturation_penalty
-
-    if current.hatcheries > 0:
-        workers_per_base = current.workers / current.hatcheries
-        if workers_per_base >= 16:
-            reward += reward_weights.get("workers_per_hatchery", 0.0)
-
-    if action_succeeded and action_idx == 3:
-        reward += reward_weights.get("attack_action", 0.0)
-
-    if delta_structures > 0:
-        reward += reward_weights.get("structure_built", 0.0)
-
-    if current.workers < 5 and current.hatcheries >= 1:
-        reward += reward_weights.get("low_worker_penalty", 0.0)
-
-    if current.supply_left <= 0:
-        reward += reward_weights.get("supply_penalty", 0.0)
-
-    if current.enemy_base_distance is not None and current.enemy_base_distance < 20:
-        reward += reward_weights.get("enemy_base_proximity", 0.0) * (1.0 - current.enemy_base_distance / 20.0)
-
-    if current.idle_army and action_idx in (27, 28):
-        reward += reward_weights.get("army_movement", 0.0)
-
-    wn = current.workers
-    # Reduced milestone set: only keep larger, meaningful milestones
-    if wn >= 32 and not milestones.get("32", False):
-        milestones["32"] = True
-        reward += reward_weights.get("worker_milestone_32", 0.0)
-    if wn >= 60 and not milestones.get("60", False):
-        milestones["60"] = True
-        reward += reward_weights.get("worker_milestone_60", 0.0)
-
-    # No clipping in probe: return raw shaped reward
-    return float(reward)
+def score_scenarios(scaffold: Scaffold) -> list[float]:
+    """Scaffold's step reward for each of OFFLINE_SCENARIOS."""
+    rewards = []
+    for _name, changes, action_succeeded, action_idx in OFFLINE_SCENARIOS:
+        current = dict(BASELINE_METRICS)
+        for key, change in changes.items():
+            current[key] += change
+        rewards.append(scaffold._shaped_reward(dict(BASELINE_METRICS), current, action_succeeded, action_idx))
+    return rewards
 
 
-def offline_reward_report(reward_weights: dict[str, float]) -> None:
-    print("[RewardProbe] offline reward scenarios")
+def weights_no_scenario_uses(scaffold: Scaffold) -> list[str]:
+    """The reward weights no scenario's reward changes with: weights the reward ignores,
+    or terms that need a scenario."""
+    weights = scaffold._reward_weights
+    rewards = score_scenarios(scaffold)
+    unused = []
+    for key in sorted(weights):
+        original = weights[key]
+        weights[key] = original * 2.0 if original else 1.0
+        try:
+            if score_scenarios(scaffold) == rewards:
+                unused.append(key)
+        finally:
+            weights[key] = original
+    return unused
 
-    scenarios: list[tuple[str, RewardSnapshot, RewardSnapshot, bool, int]] = [
-        (
-            "baseline / no change",
-            RewardSnapshot(workers=12, army=0, hatcheries=1, supply_left=5),
-            RewardSnapshot(workers=12, army=0, hatcheries=1, supply_left=5),
-            False,
-            0,
-        ),
-        (
-            "+1 worker",
-            RewardSnapshot(workers=13, army=0, hatcheries=1, supply_left=4),
-            RewardSnapshot(workers=12, army=0, hatcheries=1, supply_left=5),
-            True,
-            4,
-        ),
-        (
-            "+1 army unit",
-            RewardSnapshot(workers=12, army=1, hatcheries=1, supply_left=4),
-            RewardSnapshot(workers=12, army=0, hatcheries=1, supply_left=5),
-            True,
-            2,
-        ),
-        (
-            "+1 structure / expansion",
-            RewardSnapshot(workers=12, army=0, hatcheries=2, structures=3, supply_left=5),
-            RewardSnapshot(workers=12, army=0, hatcheries=1, structures=2, supply_left=5),
-            True,
-            36,
-        ),
-        (
-            "queen exists",
-            RewardSnapshot(workers=18, army=0, hatcheries=1, has_queen=True, supply_left=6),
-            RewardSnapshot(workers=18, army=0, hatcheries=1, supply_left=6),
-            False,
-            0,
-        ),
-        (
-            "attack success",
-            RewardSnapshot(workers=20, army=6, hatcheries=2, idle_army=True, enemy_base_distance=10, supply_left=3),
-            RewardSnapshot(workers=20, army=6, hatcheries=2, idle_army=True, enemy_base_distance=12, supply_left=3),
-            True,
-            3,
-        ),
-        (
-            "supply blocked",
-            RewardSnapshot(workers=18, army=4, hatcheries=1, supply_left=0),
-            RewardSnapshot(workers=18, army=4, hatcheries=1, supply_left=1),
-            False,
-            0,
-        ),
-        (
-            "worker milestones burst",
-            RewardSnapshot(workers=60, army=0, hatcheries=4, supply_left=8),
-            RewardSnapshot(workers=15, army=0, hatcheries=4, supply_left=8),
-            True,
-            4,
-        ),
-        (
-            "enemy structure kill",
-            RewardSnapshot(workers=24, army=8, hatcheries=2, enemy_structures_destroyed=1, enemy_base_distance=8, supply_left=4),
-            RewardSnapshot(workers=24, army=8, hatcheries=2, enemy_structures_destroyed=0, enemy_base_distance=8, supply_left=4),
-            True,
-            3,
-        ),
-    ]
 
-    print("[RewardProbe] reward clipping: none (raw shaped rewards are returned)")
-    for name, current, previous, action_succeeded, action_idx in scenarios:
-        milestones: dict[str, bool] = {}
-        reward = compute_reward(
-            current,
-            previous,
-            reward_weights,
-            action_succeeded=action_succeeded,
-            action_idx=action_idx,
-            milestones=milestones,
-        )
-        print(f"[RewardProbe] {name:<24} reward={reward:+.4f}")
+def offline_reward_report(scaffold: Scaffold) -> None:
+    """Print Scaffold's reward for the made-up steps of OFFLINE_SCENARIOS, and its weights."""
+    print("[RewardProbe] offline: Scaffold's step reward for made-up steps in a one-base game")
+    print("[RewardProbe] (before the stage's shaping_scale; each step is clipped to [-3, 3])")
+    for (name, *_), reward in zip(OFFLINE_SCENARIOS, score_scenarios(scaffold)):
+        print(f"[RewardProbe]   {name:<28} {reward:+.4f}")
 
-    print("[RewardProbe] weight summary")
-    for key in sorted(reward_weights):
-        print(f"[RewardProbe]   {key}: {reward_weights[key]:+.4f}")
+    weights = scaffold._reward_weights
+    print("[RewardProbe] reward weights")
+    for key in sorted(weights):
+        print(f"[RewardProbe]   {key}: {weights[key]:+.4f}")
+    unused = weights_no_scenario_uses(scaffold)
+    if unused:
+        print(f"[RewardProbe] no scenario's reward depends on: {', '.join(unused)}")
 
 
 def discover_bots() -> list[str]:
@@ -429,7 +323,7 @@ def main() -> None:
         config = tomllib.load(f)
 
     if config.get("offline", False):
-        offline_reward_report(Scaffold()._reward_weights)
+        offline_reward_report(Scaffold())
         return
 
     difficulty = Difficulty[config.get("difficulty", "Easy")]
@@ -505,8 +399,7 @@ def main() -> None:
             print(f"[RewardProbe] final_summary: {agent_bot.reward_stats.summary()}")
         except Exception as exc:
             print(f"[RewardProbe] live SC2 match failed: {exc}")
-            weights = agent_bot._reward_weights if agent_bot is not None else Scaffold()._reward_weights
-            offline_reward_report(weights)
+            offline_reward_report(agent_bot if agent_bot is not None else Scaffold())
 
     if csv_logger is not None:
         csv_logger.close()

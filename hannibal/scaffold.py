@@ -2033,6 +2033,32 @@ class Scaffold(BotAI):
             + w["defense_kills"]   * base_safety
         )
 
+    def _shaped_reward(self, prev: dict[str, float], current: dict[str, float],
+                       action_succeeded: bool = True, action_idx: int = -1) -> float:
+        """The shaped reward of one step, from the metrics (see _collect_metrics) before
+        and after it: the change in potential, plus progress in tech, gas spent and
+        damage dealt, plus a small penalty when the chosen action failed, clipped to
+        [-3, 3]. It depends only on its arguments, so tools/reward_probe.py can score
+        made-up steps with it."""
+        reward = self._potential(current) - self._potential(prev)
+
+        tech_delta = current.get("tech_level", 0.0) - prev.get("tech_level", 0.0)
+        reward += self._reward_weights.get("tech_progress", 0.0) * tech_delta
+
+        tech_struct_delta = current.get("tech_structures", 0.0) - prev.get("tech_structures", 0.0)
+        reward += self._reward_weights.get("tech_structures", 0.0) * tech_struct_delta
+
+        gas_spent_delta = current.get("spent_vespene", 0.0) - prev.get("spent_vespene", 0.0)
+        reward += self._reward_weights.get("gas_spent", 0.0) * max(0.0, gas_spent_delta)
+
+        damage_delta = max(0.0, current.get("total_damage_dealt", 0.0) - prev.get("total_damage_dealt", 0.0))
+        reward += self._reward_weights.get("damage_dealt", 0.0) * damage_delta
+
+        if not action_succeeded and action_idx >= 0:
+            reward += self._reward_weights.get("failed_action", 0.0)
+
+        return float(max(-3.0, min(3.0, reward)))
+
     def _compute_step_reward(self, action_succeeded: bool, action_idx: int = -1) -> float:
         current = self._collect_metrics()
         self._update_performance_accumulator(current)
@@ -2044,32 +2070,13 @@ class Scaffold(BotAI):
             self._prev_time             = self.time
             return 0.0
 
-        reward = self._potential(current) - self._potential(self._prev_metrics)
-
-        tech_delta = current.get("tech_level", 0.0) - self._prev_metrics.get("tech_level", 0.0)
-        reward += self._reward_weights.get("tech_progress", 0.0) * tech_delta
-
-        tech_struct_delta = current.get("tech_structures", 0.0) - self._prev_metrics.get("tech_structures", 0.0)
-        reward += self._reward_weights.get("tech_structures", 0.0) * tech_struct_delta
-
-        gas_spent_delta = current.get("spent_vespene", 0.0) - self._prev_metrics.get("spent_vespene", 0.0)
-        reward += self._reward_weights.get("gas_spent", 0.0) * max(0.0, gas_spent_delta)
-
-        score = self.state.score
-        curr_damage = (float(getattr(score, "total_damage_dealt_life", 0.0))
-                       + float(getattr(score, "total_damage_dealt_shields", 0.0)))
-        prev_damage = self._prev_metrics.get("total_damage_dealt", 0.0)
-        damage_delta = max(0.0, curr_damage - prev_damage)
-        reward += self._reward_weights.get("damage_dealt", 0.0) * damage_delta
-
-        if not action_succeeded and action_idx >= 0:
-            reward += self._reward_weights.get("failed_action", 0.0)
+        reward = self._shaped_reward(self._prev_metrics, current, action_succeeded, action_idx)
 
         self._prev_metrics            = current
         self._prev_minerals           = self.minerals
         self._prev_time               = self.time
 
-        return float(max(-3.0, min(3.0, reward)))
+        return reward
 
     def _sync_cumulative_score_fallback(self):
         score = self.state.score

@@ -15,5 +15,5 @@ time_limit_seconds = 300
 matches = 1
 # Every step's reward is appended here (a path from the repo root); "" for no CSV.
 csv = "reward_probe.csv"
-# true: print the reward of a few made-up scenarios instead of playing a game.
+# true: score a few made-up steps with Scaffold's reward instead of playing a game.
 offline = false
