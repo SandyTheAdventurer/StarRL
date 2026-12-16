@@ -19,6 +19,10 @@
 #   time_limit_minutes  game time before the game ends in a tie
 #   shaping_scale       multiplies the dense shaped reward; the win/loss reward
 #                       (+5 win, -5 loss, -2.5 tie) is never scaled
+#   gamma               PPO discount (optional; default 0.999), raised as games get
+#                       longer so the result reaches earlier decisions. At 5.6 steps a
+#                       game second its half-life is 2 minutes at 0.999, 4 at 0.9995,
+#                       7 at 0.9997 (OpenAI Five annealed 0.998 to 0.9997 the same way)
 #   ent_coef            entropy bonus: exploration, high early and lower later
 #   locked_actions      action names (hannibal/scaffold.py, ACTION_IDS) masked out
 #                       in the stage. Locking morph_to_lair keeps out all Lair tech,
@@ -64,6 +68,7 @@ name = "first_blood"
 maps = ["Simple64"]
 time_limit_minutes = 10
 shaping_scale = 1.0
+gamma = 0.999
 ent_coef = 0.05
 locked_actions = ["morph_to_lair"]
 promote = { win_rate = 0.8, window = 20 }
@@ -77,6 +82,7 @@ name = "very_easy"
 maps = ["Simple64", "CeruleanFallLE", "AutomatonLE", "KairosJunctionLE"]
 time_limit_minutes = 15
 shaping_scale = 1.0
+gamma = 0.999
 ent_coef = 0.04
 locked_actions = ["morph_to_lair"]
 promote = { win_rate = 0.8, window = 20 }
@@ -93,6 +99,7 @@ maps = [
 ]
 time_limit_minutes = 20
 shaping_scale = 0.75
+gamma = 0.9995
 ent_coef = 0.03
 locked_actions = ["morph_to_hive"]
 promote = { win_rate = 0.75, window = 20 }
@@ -107,6 +114,7 @@ name = "medium"
 maps = ["ladder"]
 time_limit_minutes = 25
 shaping_scale = 0.5
+gamma = 0.9995
 ent_coef = 0.02
 promote = { win_rate = 0.7, window = 30 }
 opponents = [
@@ -122,6 +130,7 @@ name = "hard"
 maps = ["ladder"]
 time_limit_minutes = 30
 shaping_scale = 0.25
+gamma = 0.9997
 ent_coef = 0.015
 promote = { win_rate = 0.6, window = 40 }
 opponents = [
@@ -138,6 +147,7 @@ name = "league"
 maps = ["ladder"]
 time_limit_minutes = 30
 shaping_scale = 0.1
+gamma = 0.9997
 ent_coef = 0.01
 opponents = [
     { kind = "self", pick = "pfsp", weight = 0.35 },

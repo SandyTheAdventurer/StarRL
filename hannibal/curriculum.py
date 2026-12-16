@@ -76,6 +76,7 @@ class Stage:
     shaping_scale: float
     ent_coef: float
     locked_actions: tuple[str, ...] = ()
+    gamma: float | None = None                # PPO discount; None: the agent's default
     promote_win_rate: float | None = None     # None: stay in this stage
     promote_window: int = 20
     promote_min_games: int = 20
@@ -170,6 +171,8 @@ class Curriculum:
                 raise ValueError(f"{where}: time_limit_minutes must be positive")
             if stage.shaping_scale < 0 or stage.ent_coef < 0:
                 raise ValueError(f"{where}: shaping_scale and ent_coef must not be negative")
+            if stage.gamma is not None and not 0 < stage.gamma < 1:
+                raise ValueError(f"{where}: gamma must be in (0, 1)")
             if stage.promote_win_rate is not None:
                 if not 0 < stage.promote_win_rate <= 1:
                     raise ValueError(f"{where}: promote win_rate must be in (0, 1]")
@@ -336,7 +339,7 @@ class Curriculum:
 
 _STAGE_KEYS = {
     "name", "opponents", "maps", "time_limit_minutes", "shaping_scale", "ent_coef",
-    "locked_actions", "promote",
+    "locked_actions", "promote", "gamma",
 }
 _PROMOTE_KEYS = {"win_rate", "window", "min_games"}
 _OPPONENT_KEYS = {"kind", "weight", "difficulty", "race", "build", "bot", "pick", "gate"}
@@ -369,6 +372,7 @@ def _parse_stage(raw: dict[str, Any], index: int) -> Stage:
         shaping_scale=float(raw["shaping_scale"]),
         ent_coef=float(raw["ent_coef"]),
         locked_actions=tuple(str(a) for a in raw.get("locked_actions", ())),
+        gamma=float(raw["gamma"]) if "gamma" in raw else None,
         promote_win_rate=float(promote["win_rate"]) if promote else None,
         promote_window=window,
         promote_min_games=int(promote.get("min_games", window)) if promote else window,

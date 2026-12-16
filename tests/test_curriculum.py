@@ -77,6 +77,10 @@ def test_train_toml_is_a_valid_curriculum():
     assert shaping[-1] < shaping[0]
     ent = [s.ent_coef for s in stages]
     assert ent == sorted(ent, reverse=True)
+    gammas = [s.gamma for s in stages]
+    assert all(g is not None for g in gammas)
+    assert gammas == sorted(gammas), "the horizon only grows, as games get longer"
+    assert gammas[-1] > gammas[0]
     # Self-play only once the agent can beat scripted opponents, never at the start.
     assert not any(o.kind == "self" for s in stages[:2] for o in s.opponents)
     assert any(o.kind == "self" for o in stages[-1].opponents)
@@ -88,6 +92,8 @@ def test_train_toml_is_a_valid_curriculum():
     ("bad_stage", "message"),
     [
         (stage(shaping_sacle=1.0), "unknown keys"),
+        (stage(gamma=1.0), "gamma"),
+        (stage(gamma=0.0), "gamma"),
         (stage(opponents=[{"kind": "builtin", "difficulty": "Impossible"}]), "difficulty"),
         (stage(opponents=[{"kind": "scripted", "bot": "NoSuchBot"}]), "unknown scripted bot"),
         (stage(opponents=[{"kind": "robot"}]), "kind"),

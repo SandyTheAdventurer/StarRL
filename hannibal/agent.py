@@ -166,6 +166,7 @@ class StarAgent(Scaffold):
         self.normalize_returns = normalize_returns
         self.return_rms = RunningMeanStd()
         self.gamma = gamma
+        self._gamma_base = gamma        # what apply_curriculum(gamma=None) returns to
         self.lam = lam
         self.clip_range = clip_range
         self.max_grad_norm = max_grad_norm
@@ -323,18 +324,23 @@ class StarAgent(Scaffold):
         """Set the current training round number."""
         self.round_number = round_num
 
-    def apply_curriculum(self, *, shaping_scale: float, ent_coef: float, locked_actions=()):
+    def apply_curriculum(self, *, shaping_scale: float, ent_coef: float, locked_actions=(),
+                         gamma: float | None = None):
         """Per-stage training settings (see curriculum.py); call between games.
 
         shaping_scale multiplies the dense shaped reward; the win/loss reward is never
         scaled, so lowering it hands the objective over to winning. ent_coef replaces the
         entropy bonus. locked_actions (action names) are masked out on top of the
-        legality mask, which keeps whole tech tiers out of early exploration.
+        legality mask, which keeps whole tech tiers out of early exploration. gamma
+        replaces the PPO discount, which the reward shaping uses too; None restores the
+        one the agent was made with. A longer horizon lets later stages credit early
+        decisions with the result of a longer game.
         """
         unknown = sorted(set(locked_actions) - set(ACTION_IDS))
         if unknown:
             raise ValueError(f"Unknown action names in locked_actions: {unknown}")
         self.shaping_scale = float(shaping_scale)
+        self.gamma = float(gamma) if gamma is not None else self._gamma_base
         self.ent_coef = float(ent_coef)
         self._ent_coef_base = float(ent_coef)
         self._ent_coef_adaptive = float(ent_coef)

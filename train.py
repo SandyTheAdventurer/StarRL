@@ -301,7 +301,7 @@ def _play_game(map_name, players, time_limit_seconds):
 
 
 def _round_metrics(round_num, metrics, scores, agent_stats, stats, hannibal_elo, recent_results,
-                   recent_selfplay_results, curriculum, stage_index):
+                   recent_selfplay_results, curriculum, stage_index, gamma=None):
     """One round's values to log: results, curriculum progress, the game's performance
     metrics and scores, and the agent's env/* and ppo/* stats."""
     total = stats["wins"] + stats["losses"] + stats["ties"]
@@ -323,6 +323,8 @@ def _round_metrics(round_num, metrics, scores, agent_stats, stats, hannibal_elo,
         "curriculum/ent_coef": stage.ent_coef,
         "curriculum/snapshots": len(curriculum.snapshots),
     }
+    if gamma is not None:
+        values["curriculum/gamma"] = gamma
     gate_win_rate = curriculum.gate_win_rate()
     if gate_win_rate is not None:
         values["curriculum/gate_win_rate"] = gate_win_rate
@@ -470,6 +472,7 @@ def main():
             shaping_scale=stage.shaping_scale,
             ent_coef=stage.ent_coef,
             locked_actions=stage.locked_actions,
+            gamma=stage.gamma,
         )
         matchup = curriculum.sample(rng)
         map_name = rng.choice(stage_maps[stage.name])
@@ -518,7 +521,7 @@ def main():
         logger.info(f"Performance: {scores}")
         tracker.log(_round_metrics(
             round_num, metrics, scores, hannibal_agent.pop_stats(), stats, elo_ratings[hannibal.name],
-            recent_results, recent_selfplay_results, curriculum, stage_index,
+            recent_results, recent_selfplay_results, curriculum, stage_index, gamma=hannibal_agent.gamma,
         ), step=round_num)
         figure = plot_radar_chart(scores)
         tracker.log_image("performance/radar", figure, step=round_num)

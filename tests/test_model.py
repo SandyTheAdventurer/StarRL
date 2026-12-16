@@ -314,6 +314,11 @@ def test_apply_curriculum():
     assert agent._locked_actions.tolist() == sorted([ACTION_IDS["morph_to_lair"], ACTION_IDS["morph_to_hive"]])
     agent.apply_curriculum(shaping_scale=1.0, ent_coef=0.05)
     assert agent._locked_actions.numel() == 0
+    default_gamma = agent.gamma
+    agent.apply_curriculum(shaping_scale=1.0, ent_coef=0.05, gamma=0.9997)
+    assert agent.gamma == 0.9997            # PPO and the reward shaping read the same gamma
+    agent.apply_curriculum(shaping_scale=1.0, ent_coef=0.05)
+    assert agent.gamma == default_gamma     # a stage without gamma restores the default
     with pytest.raises(ValueError, match="build_death_star"):
         agent.apply_curriculum(shaping_scale=1.0, ent_coef=0.05, locked_actions=["build_death_star"])
 
