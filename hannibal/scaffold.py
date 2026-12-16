@@ -292,6 +292,36 @@ N_RESOURCE_FEATURES = 16
 INCOME_EMA_SECONDS = 10.0
 INCOME_NORM = 50.0          # minerals per game second; about three saturated bases
 
+# Caps of the reward potential's terms (Scaffold._potential_terms): a term grows to 1 at
+# its cap and stays there.
+WORKER_CAP = 66.0           # worker supply: three bases with 16 drones on minerals, 6 on gas
+INCOME_CAP = 4500.0         # minerals and gas per game minute: about three saturated bases
+TOWNHALL_CAP = 4.0
+ARMY_SUPPLY_CAP = 120.0
+TECH_CAP = 6.0              # groups of _TECH_GROUPS
+THREAT_CAP = 30.0           # enemy units near our townhalls
+TRADE_SCALE = 2000.0        # resources; the trade term is tanh(balance / TRADE_SCALE)
+
+# Tech buildings of the reward's tech term: each group counts once, whatever the build
+# progress. A morphed building still counts for the one it came from, and a morph counts
+# from the moment it starts (_MORPHS).
+_TECH_GROUPS = (
+    (UnitTypeId.SPAWNINGPOOL,),
+    (UnitTypeId.ROACHWARREN,),
+    (UnitTypeId.BANELINGNEST,),
+    (UnitTypeId.EVOLUTIONCHAMBER,),
+    (UnitTypeId.LAIR, UnitTypeId.HIVE),
+    (UnitTypeId.HYDRALISKDEN,),
+    (UnitTypeId.SPIRE, UnitTypeId.GREATERSPIRE),
+    (UnitTypeId.LURKERDENMP,),
+    (UnitTypeId.INFESTATIONPIT,),
+    (UnitTypeId.HIVE,),
+    (UnitTypeId.GREATERSPIRE,),
+    (UnitTypeId.ULTRALISKCAVERN,),
+)
+_MORPHS = frozenset({UnitTypeId.LAIR, UnitTypeId.HIVE, UnitTypeId.GREATERSPIRE})
+_SCORE_CATEGORIES = ("none", "army", "economy", "technology", "upgrade")
+
 _SNAPSHOT = DisplayType.Snapshot.value
 _CREEP_TUMOR_IDS = frozenset(t.value for t in (
     UnitTypeId.CREEPTUMOR, UnitTypeId.CREEPTUMORBURROWED,
@@ -314,6 +344,16 @@ _OWN_STRUCTURE_PRIORITY = {
         UnitTypeId.SPINECRAWLERUPROOTED, UnitTypeId.SPORECRAWLER, UnitTypeId.SPORECRAWLERUPROOTED,
     )},
 }
+
+
+def _score_total(score, kind: str) -> float:
+    """Minerals plus gas, over every score category, of the score's `kind` ("killed" or
+    "lost") fields: the value of all units and structures we destroyed or lost. Our own
+    units we destroy ourselves count as friendly fire instead."""
+    return float(sum(
+        getattr(score, f"{kind}_{resource}_{category}")
+        for resource in ("minerals", "vespene") for category in _SCORE_CATEGORIES
+    ))
 
 
 class TypeIndexedUnits(Units):
@@ -361,7 +401,7 @@ class Scaffold(BotAI):
     def __init__(
         self,
         entity_budgets: tuple[int, int, int, int] = ENTITY_BUDGETS,
-        reward_weights: dict | None = None,
+        reward_weights: dict[str, float] | None = None,
         log_level: int = 0,
         min_attack_supply: float = 4.0,
         min_attack_units: int = 4,
@@ -378,26 +418,25 @@ class Scaffold(BotAI):
         self.total_actions = 41
         self.unit_command_uses_self_do = True
 
-        # Weights of the shaped step reward (_potential and _shaped_reward).
+        # Weights of the shaped reward (_shaped_reward): of the potential's terms, which
+        # each run from 0 to 1 (_potential_terms), and of the trade term, from -1 to 1
+        # (_trade). reward_weights overrides some of them.
         self._reward_weights = {
-            # ── Potential terms (smooth, fire every step) ──────────────────
-            "phi_workers":        0.03,
-            "phi_army_supply":    0.04,
-            "phi_hatcheries":     0.30,
-            "phi_income":         1.50,
-            "phi_tech_level":     0.50,
-            # Base safety: 1 with no enemy unit near our townhalls, 0 with 30 or more.
-            "defense_kills":      0.50,
-
-            # ── Damage dealt, tech progress, gas spent ─────────────────────
-            "damage_dealt":       0.02,
-            "tech_progress":      0.75,
-            "tech_structures":    0.20,
-            "gas_spent":          0.002,
-
-            # ── Penalty ─────────────────────────────────────────────────────
-            "failed_action":      -0.02,
+            "workers":     0.75,
+            "income":      0.75,
+            "townhalls":   0.50,
+            "army":        1.50,
+            "tech":        0.75,
+            "base_safety": 0.50,
+            "trade":       1.50,
         }
+        if reward_weights:
+            unknown = sorted(set(reward_weights) - set(self._reward_weights))
+            if unknown:
+                raise ValueError(f"Unknown reward weights: {unknown}")
+            self._reward_weights.update({key: float(w) for key, w in reward_weights.items()})
+        # The discount the shaped reward assumes; StarAgent sets its own PPO gamma.
+        self.gamma = 1.0
         self._log_level = log_level
         self._min_attack_supply = float(min_attack_supply)
         self._min_attack_units = int(min_attack_units)
@@ -432,11 +471,11 @@ class Scaffold(BotAI):
         }
         self._reset_performance_accumulator()
         self._prev_metrics = None
-        self._prev_minerals = None
-        self._prev_time = None
         self._prev_score_cumulative = None
         self._income_ema = 0.0
         self._income_prev = None
+        self._collection_ema = 0.0
+        self._collection_prev = None
         self.unit_tags_received_action = set()
 
     # =========================================================================
@@ -579,6 +618,23 @@ class Scaffold(BotAI):
             self._income_ema += (1.0 - math.exp(-dt / INCOME_EMA_SECONDS)) * (rate - self._income_ema)
         self._income_prev = (collected, now)
         return self._income_ema
+
+    def _update_collection_ema(self) -> float:
+        """The game's income estimate, minerals plus gas per game minute, smoothed over
+        ~INCOME_EMA_SECONDS for the reward. The estimate moves 28 at a time, back and
+        forth, as workers return cargo, and the reward would pay out each move. Updates at
+        most once per game loop, so reading it twice in a step changes nothing."""
+        score = self.state.score
+        rate = float(score.collection_rate_minerals + score.collection_rate_vespene)
+        now = self.time
+        prev = self._collection_prev
+        if prev is None or now < prev:
+            self._collection_ema = 0.0
+        elif now > prev:
+            dt = now - prev
+            self._collection_ema += (1.0 - math.exp(-dt / INCOME_EMA_SECONDS)) * (rate - self._collection_ema)
+        self._collection_prev = now
+        return self._collection_ema
 
     def _static_height_layer(self, target_h: int, target_w: int) -> np.ndarray:
         """Terrain height never changes within a game, so resize it once per game."""
@@ -1934,30 +1990,32 @@ class Scaffold(BotAI):
         return True
 
     # =========================================================================
-    # REWARD / METRICS  (unchanged from original)
+    # REWARD / METRICS
     # =========================================================================
+    #
+    # The step reward has two parts (_shaped_reward), both multiplied by the curriculum
+    # stage's shaping_scale; StarAgent.on_end adds the win/loss reward to a game's last
+    # step, unscaled.
+    #
+    # Potential-based shaping, gamma * Φ(next) - Φ(this), where the potential Φ
+    # (_potential) scores economy, army, tech and base safety. A game's last step pays Φ
+    # back (_terminal_shaping), so a whole game's shaping adds up to -Φ(start) whatever
+    # happens in it: it rewards progress as it happens, which speeds up learning, without
+    # changing what is worth doing (Ng et al. 1999; Grześ 2017 on episodic tasks).
+    #
+    # The trade term (_trade): the resources we destroyed minus those we lost, through a
+    # tanh. Its changes add up to the trade at the end of the game, which stays: good
+    # fights pay for good, as the damage and kill rewards of SMAC and OpenAI Five do.
 
-    def _collect_metrics(self) -> dict:
+    def _collect_metrics(self) -> dict[str, float]:
+        """This step's numbers, for the reward (_potential_terms, _trade) and for the
+        per-game averages of get_performance_metrics.
+
+        The reward reads game values only: python-sc2 counts a unit ordered this step in
+        supply_used at once, but the game shows it from the next observation, so a step's
+        reward is what its action changed."""
         score = self.state.score
-        army_count   = sum(self.units(u).amount for u in self.army_units)
-        enemy_kills  = (float(getattr(score, "killed_minerals_units", 0.0))
-                        + float(getattr(score, "killed_vespene_units", 0.0)))
-        structure_kills = (float(getattr(score, "killed_minerals_structures", 0.0))
-                           + float(getattr(score, "killed_vespene_structures", 0.0)))
-        lost_army    = (float(getattr(score, "lost_minerals_army", 0.0))
-                        + float(getattr(score, "lost_vespene_army", 0.0)))
-        lost_workers = (float(getattr(score, "lost_minerals_economy", 0.0))
-                        + float(getattr(score, "lost_vespene_economy", 0.0)))
-        spent_vespene = float(getattr(score, "spent_vespene", 0.0))
-        hatcheries   = float(self.townhalls.amount)
-        supply_used  = self.supply_used
-        supply_cap   = self.supply_cap
-
-        # Smoothed income (get_observation updates it each step). The raw per-step rate
-        # used before was 0 on most steps, since minerals arrive 5 at a time, and capped
-        # at 1 on the rest, so the income potential flipped between 0 and its full
-        # weight almost every step: noise the critic could not predict.
-        income_rate = self._income_ema / INCOME_NORM
+        army_count = sum(self.units(u).amount for u in self.army_units)
 
         if self.structures(UnitTypeId.HIVE).ready:
             tech_level = 2.0
@@ -1966,114 +2024,104 @@ class Scaffold(BotAI):
         else:
             tech_level = 0.0
 
-        tech_structures = (
-            float(self.structures(UnitTypeId.LAIR).ready.amount)
-            + float(self.structures(UnitTypeId.HIVE).ready.amount)
-            + float(self.structures(UnitTypeId.SPIRE).ready.amount)
-            + float(self.structures(UnitTypeId.GREATERSPIRE).ready.amount)
-            + float(self.structures(UnitTypeId.HYDRALISKDEN).ready.amount)
-            + float(self.structures(UnitTypeId.INFESTATIONPIT).ready.amount)
-        )
-
         enemy_near_base = 0.0
         if self.townhalls and self.enemy_units:
             for th in self.townhalls:
                 enemy_near_base += float(self.enemy_units.closer_than(self._attack_defend_radius, th).amount)
 
         return {
+            # Per-game averages (get_performance_metrics).
             "workers": float(self.workers.amount),
             "army": float(army_count),
             "minerals": float(self.minerals),
             "gas": float(self.vespene),
-            "enemy_unit_kills": enemy_kills,
-            "enemy_structures_destroyed": structure_kills,
-            "lost_army": lost_army,
-            "lost_workers": lost_workers,
-            "spent_vespene": spent_vespene,
-            "hatcheries": hatcheries,
-            "supply_used": float(supply_used),
-            "supply_cap": float(supply_cap),
-            "game_time": float(self.time),
+            "hatcheries": float(self.townhalls.amount),     # also the townhall term
+            "supply_used": float(self.supply_used),
+            "supply_cap": float(self.supply_cap),
             "structures": float(self.structures.amount),
             "queen_count": float(self.units(UnitTypeId.QUEEN).ready.amount),
-            "income_rate": income_rate,
+            # Smoothed mineral income, which get_observation updates each step.
+            "income_rate": self._income_ema / INCOME_NORM,
             "tech_level": tech_level,
-            "tech_structures": tech_structures,
-            "total_damage_dealt": float(getattr(score, "total_damage_dealt_life", 0.0))
-                                  + float(getattr(score, "total_damage_dealt_shields", 0.0)),
+            # The reward. Supply counts units in production (eggs, queens in training)
+            # from the step they are ordered in.
+            "worker_supply": float(score.food_used_economy),
+            "army_supply": float(score.food_used_army),
+            # The game's income estimate, minerals plus gas per game minute, smoothed.
+            "collection_rate": self._update_collection_ema(),
+            "tech_buildings": float(self._count_tech_buildings()),
             "enemy_near_base": enemy_near_base,
+            "value_killed": _score_total(score, "killed"),
+            "value_lost": _score_total(score, "lost"),
         }
 
-    def _potential(self, metrics: dict) -> float:
-        w = self._reward_weights
-        workers     = min(metrics.get("workers", 0), 60)
-        army_supply = max(min(metrics.get("supply_used", 0) - workers, 100), 0)
-        hatcheries  = min(metrics.get("hatcheries", 0), 6)
-        income      = min(metrics.get("income_rate", 0), 1.0)
-        tech        = metrics.get("tech_level", 0)
-        enemy_near  = min(metrics.get("enemy_near_base", 0), 30)
-        base_safety = max(0, 30 - enemy_near) / 30.0
-        return (
-            w["phi_workers"]     * workers
-            + w["phi_army_supply"] * army_supply
-            + w["phi_hatcheries"]  * hatcheries
-            + w["phi_income"]      * income
-            + w["phi_tech_level"]  * tech
-            + w["defense_kills"]   * base_safety
-        )
+    def _count_tech_buildings(self) -> int:
+        """How many groups of _TECH_GROUPS we have, built or under construction."""
+        count = 0
+        for group in _TECH_GROUPS:
+            if self.structures.of_type(group) or (group[0] in _MORPHS and self.already_pending(group[0]) > 0):
+                count += 1
+        return count
 
-    def _shaped_reward(self, prev: dict[str, float], current: dict[str, float],
-                       action_succeeded: bool = True, action_idx: int = -1) -> float:
-        """The shaped reward of one step, from the metrics (see _collect_metrics) before
-        and after it: the change in potential, plus progress in tech, gas spent and
-        damage dealt, plus a small penalty when the chosen action failed, clipped to
-        [-3, 3]. It depends only on its arguments, so tools/reward_probe.py can score
-        made-up steps with it."""
-        reward = self._potential(current) - self._potential(prev)
+    def _potential_terms(self, metrics: dict[str, float]) -> dict[str, float]:
+        """The terms of the potential Φ (_potential), each from 0 to 1."""
+        townhalls = metrics["hatcheries"]
+        threat = min(metrics["enemy_near_base"], THREAT_CAP) / THREAT_CAP
+        return {
+            "workers": min(metrics["worker_supply"], WORKER_CAP) / WORKER_CAP,
+            "income": min(metrics["collection_rate"], INCOME_CAP) / INCOME_CAP,
+            "townhalls": min(townhalls, TOWNHALL_CAP) / TOWNHALL_CAP,
+            "army": min(metrics["army_supply"], ARMY_SUPPLY_CAP) / ARMY_SUPPLY_CAP,
+            "tech": min(metrics["tech_buildings"], TECH_CAP) / TECH_CAP,
+            # No enemy is near our townhalls when we have none, which is no safety.
+            "base_safety": 1.0 - threat if townhalls > 0 else 0.0,
+        }
 
-        tech_delta = current.get("tech_level", 0.0) - prev.get("tech_level", 0.0)
-        reward += self._reward_weights.get("tech_progress", 0.0) * tech_delta
+    def _potential(self, metrics: dict[str, float]) -> float:
+        """Φ, how well the game is going apart from fights: the weighted sum of
+        _potential_terms."""
+        weights = self._reward_weights
+        return sum(weights[name] * term for name, term in self._potential_terms(metrics).items())
 
-        tech_struct_delta = current.get("tech_structures", 0.0) - prev.get("tech_structures", 0.0)
-        reward += self._reward_weights.get("tech_structures", 0.0) * tech_struct_delta
+    def _trade(self, metrics: dict[str, float]) -> float:
+        """The trade term: the weighted tanh of the resources (minerals plus gas) of what
+        we destroyed minus what we lost, units and structures."""
+        balance = metrics["value_killed"] - metrics["value_lost"]
+        return self._reward_weights["trade"] * math.tanh(balance / TRADE_SCALE)
 
-        gas_spent_delta = current.get("spent_vespene", 0.0) - prev.get("spent_vespene", 0.0)
-        reward += self._reward_weights.get("gas_spent", 0.0) * max(0.0, gas_spent_delta)
+    def _shaped_reward(self, prev: dict[str, float], current: dict[str, float]) -> float:
+        """The shaped reward of one step, from the metrics (_collect_metrics) of its
+        observation and of the next one: gamma * Φ(current) - Φ(prev), plus the change in
+        the trade term, clipped to [-3, 3], which no real step reaches. It depends only on
+        its arguments and gamma, so tools/reward_probe.py can score made-up steps."""
+        shaping = self.gamma * self._potential(current) - self._potential(prev)
+        trade = self._trade(current) - self._trade(prev)
+        return float(max(-3.0, min(3.0, shaping + trade)))
 
-        damage_delta = max(0.0, current.get("total_damage_dealt", 0.0) - prev.get("total_damage_dealt", 0.0))
-        reward += self._reward_weights.get("damage_dealt", 0.0) * damage_delta
-
-        if not action_succeeded and action_idx >= 0:
-            reward += self._reward_weights.get("failed_action", 0.0)
-
-        return float(max(-3.0, min(3.0, reward)))
-
-    def _compute_step_reward(self, action_succeeded: bool, action_idx: int = -1) -> float:
+    def _compute_step_reward(self) -> float:
+        """The shaped reward of the step this observation ends, which is the step before it;
+        0 for the first observation of a game, which ends none. Call it once per
+        observation: it also keeps the per-game statistics."""
         current = self._collect_metrics()
         self._update_performance_accumulator(current)
         self._sync_cumulative_score_fallback()
-
-        if self._prev_metrics is None:
-            self._prev_metrics          = current
-            self._prev_minerals         = self.minerals
-            self._prev_time             = self.time
+        prev, self._prev_metrics = self._prev_metrics, current
+        if prev is None:
             return 0.0
+        return self._shaped_reward(prev, current)
 
-        reward = self._shaped_reward(self._prev_metrics, current, action_succeeded, action_idx)
-
-        self._prev_metrics            = current
-        self._prev_minerals           = self.minerals
-        self._prev_time               = self.time
-
-        return reward
+    def _terminal_shaping(self) -> float:
+        """The shaping of a game's last step, which no observation follows: -Φ of the last
+        observation, as the end of a game has potential 0. Its trade change can't be seen."""
+        if self._prev_metrics is None:
+            return 0.0
+        return -self._potential(self._prev_metrics)
 
     def _sync_cumulative_score_fallback(self):
         score = self.state.score
         current_score_totals = {
-            "enemy_units_killed_value": (float(getattr(score, "killed_minerals_units", 0.0))
-                                         + float(getattr(score, "killed_vespene_units", 0.0))),
-            "enemy_structures_destroyed_value": (float(getattr(score, "killed_minerals_structures", 0.0))
-                                                  + float(getattr(score, "killed_vespene_structures", 0.0))),
+            "enemy_units_killed_value": float(score.killed_value_units),
+            "enemy_structures_destroyed_value": float(score.killed_value_structures),
             "units_lost_value": (float(getattr(score, "lost_minerals_army", 0.0))
                                  + float(getattr(score, "lost_vespene_army", 0.0))
                                  + float(getattr(score, "lost_minerals_economy", 0.0))
@@ -2253,10 +2301,8 @@ class Scaffold(BotAI):
         }
         self._reset_performance_accumulator()
         self._prev_metrics            = None
-        self._prev_minerals           = None
-        self._prev_time               = None
         self._prev_score_cumulative   = None
         self._income_ema              = 0.0
         self._income_prev             = None
-        self._milestone_32_achieved   = False
-        self._milestone_60_achieved   = False
+        self._collection_ema          = 0.0
+        self._collection_prev         = None

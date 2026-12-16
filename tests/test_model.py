@@ -352,7 +352,7 @@ def test_entity_rows_keep_the_nearest_enemies_within_budget():
 
 def test_income_ema_measures_lumpy_income():
     """Minerals arrive 5 at a time. The smoothed income must still read the true rate,
-    which is what the observation and the reward potential now use."""
+    which is what the observation uses."""
     bot = Scaffold()
     bot.reset_cumulative_stats()
     collected = 0.0

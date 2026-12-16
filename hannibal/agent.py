@@ -65,6 +65,13 @@ LATEST_VALUE_STATS = frozenset({
     "ppo/updates_total", "ppo/updates_in_episode", "ppo/learning_rate", "ppo/loss_scale",
 })
 
+# The reward of a game's result, added to its last step and never scaled by the stage's
+# shaping_scale. A game that reaches its time limit ends in a tie: not winning in time
+# counts against.
+WIN_REWARD = 5.0
+LOSS_REWARD = -5.0
+TIE_REWARD = -2.5
+
 
 class StarAgent(Scaffold):
     def __init__(self,
@@ -150,6 +157,8 @@ class StarAgent(Scaffold):
         self._episode_stats: dict[str, float] = {}
         self._episode_reward_sum = 0.0
         self._episode_reward_count = 0
+        # (action, succeeded) of the last step, whose reward the next observation settles.
+        self._last_action: tuple[int, bool] | None = None
         self.scaler = GradScaler(self.device, enabled=self.use_amp)
         self._ppo_updates_total = 0
         self._ppo_updates_in_episode = 0
@@ -346,7 +355,7 @@ class StarAgent(Scaffold):
         return stats
 
     def hyperparameters(self) -> dict[str, object]:
-        """The PPO settings, to record with a training run."""
+        """The PPO settings and the reward weights, to record with a training run."""
         return {
             "lr": self._base_lr,
             "gamma": self.gamma,
@@ -368,6 +377,7 @@ class StarAgent(Scaffold):
             "lr_schedule": self.lr_schedule,
             "lr_warmup_steps": self.lr_warmup_steps,
             "amp": self.use_amp,
+            "reward_weights": dict(self._reward_weights),
         }
 
     @staticmethod
@@ -1089,16 +1099,10 @@ class StarAgent(Scaffold):
         self.client.game_step = 4
         self._ent_coef_adaptive = self._ent_coef_base
         self.entropy_target = self._entropy_target_base
-        self._prev_metrics = self._collect_metrics()
-        self._prev_minerals = self.minerals
-        self._prev_time = self.time
         self._episode_reward_sum = 0.0
         self._episode_reward_count = 0
+        self._last_action = None
         self._reset_lstm_state()
-        self._milestone_16_achieved = False
-        self._milestone_32_achieved = False
-        self._milestone_48_achieved = False
-        self._milestone_60_achieved = False
         self.reset_cumulative_stats()
         self._pending_update = False
         self.step = 0
@@ -1107,6 +1111,15 @@ class StarAgent(Scaffold):
     async def on_step(self, iteration):
         image, resources, entities = self.get_observation()
         mask = (entities[:, 0] > 0).astype(np.float32)
+
+        # The last step's reward: what changed between its observation and this one. It
+        # goes into the last step's buffer entry before a PPO update reads the buffer.
+        reward = self.shaping_scale * self._compute_step_reward()
+        if self._last_action is not None:
+            self._log_step(self.step, *self._last_action, reward)
+            self._episode_reward_sum += reward
+            if self.train_mode and len(self.rollout_buffer) > 0:
+                self.rollout_buffer.rewards[-1] += reward
 
         if self.train_mode and self._pending_update:
             bootstrap_value = self._estimate_bootstrap_value(
@@ -1134,15 +1147,10 @@ class StarAgent(Scaffold):
         )
         action_idx = int(action.item())
 
-        # FIX: execute action and compute reward BEFORE any buffer/update logic
         success = await self._execute_action(
             action_idx, action_params=self._execution_params(action_params, entities, target)
         )
-        reward  = self.shaping_scale * self._compute_step_reward(success, action_idx)
-
-        self._log_step(iteration, action_idx, success, reward)
-
-        self._episode_reward_sum += float(reward)
+        self._last_action = (action_idx, success)
         self._episode_reward_count += 1
 
         self.step = iteration
@@ -1155,7 +1163,7 @@ class StarAgent(Scaffold):
                 obs=(image, resources, entities, mask),
                 action=action_idx,
                 log_prob=log_prob.detach(),
-                reward=reward,
+                reward=0.0,     # settled by the next observation, or by on_end
                 done=done,
                 value=value.detach(),
                 lstm_state=prev_lstm_state,
@@ -1173,26 +1181,35 @@ class StarAgent(Scaffold):
                 self._pending_update = True
 
     async def on_end(self, result):
-        # Keep terminal rewards in the same ballpark as dense shaping so the
-        # critic can fit returns instead of only win/loss.
         if result == Result.Victory:
-            final_reward = 5.0
+            final_reward = WIN_REWARD
         elif result == Result.Defeat:
-            final_reward = -5.0
+            final_reward = LOSS_REWARD
         else:
-            final_reward = -2.5
+            final_reward = TIE_REWARD
+        # The last step's reward: the result, and the shaping that pays the potential back
+        # (Scaffold._terminal_shaping), so that a game's shaping adds up to -Φ(start).
+        terminal_shaping = self._terminal_shaping()
+        last_reward = final_reward + self.shaping_scale * terminal_shaping
+        if self._last_action is not None:
+            self._log_step(self.step, *self._last_action, last_reward)
 
         if self.train_mode and len(self.rollout_buffer.rewards) > 0:
-            self.rollout_buffer.rewards[-1] += final_reward
+            self.rollout_buffer.rewards[-1] += last_reward
             self.rollout_buffer.dones[-1] = torch.as_tensor(
                 1.0,
                 dtype=torch.float32,
                 device=self.rollout_buffer.device,
             )
-        episode_reward_sum = self._episode_reward_sum + float(final_reward)
+        last_metrics = self._prev_metrics or {}
+        episode_reward_sum = self._episode_reward_sum + last_reward
         episode_reward_count = max(1, self._episode_reward_count)
         self._episode_stats = {
             "env/final_reward": float(final_reward),
+            # Φ and the trade balance at the last observation: how the game went apart
+            # from its result.
+            "env/final_potential": -terminal_shaping,
+            "env/trade_balance": last_metrics.get("value_killed", 0.0) - last_metrics.get("value_lost", 0.0),
             "env/episode_avg_reward": float(episode_reward_sum / episode_reward_count),
             "env/result": float(1 if result == Result.Victory else 0),
             "env/ppo_updates_in_episode": float(self._ppo_updates_in_episode),

@@ -22,9 +22,12 @@ game commands.
 
 **Training.** One round is one game. `train.py` asks the curriculum for an opponent and
 plays the game, updating the network with PPO every 2048 steps and when the game ends.
-The reward is the game's result plus dense shaping (economy, army, tech, damage dealt)
-that fades stage by stage, so that winning becomes the goal. A stage is passed by
-winning enough of its recent games:
+The reward is the game's result plus shaping, scaled down stage by stage so that winning
+becomes the goal. Potential-based shaping credits economy, army, tech and base safety as
+they grow, and each game pays it back at the end, so it speeds up learning without
+changing what is worth doing. A trade term credits the resources destroyed minus the
+resources lost, and that credit stays. A stage is passed by winning enough of its
+recent games:
 
 | Stage | Opponents | To pass |
 |---|---|---|

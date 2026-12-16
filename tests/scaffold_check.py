@@ -70,9 +70,19 @@ class TestAllActionsBot(Scaffold):
             assert entities[:, 0].max() < N_UNIT_TYPES
             own_units = entities[:ENTITY_BUDGETS[0]]
             assert int((own_units[:, 0] > 0).sum()) == min(len(self.units), ENTITY_BUDGETS[0])
-            self._compute_step_reward(True)
-            reward = self._compute_step_reward(True)
-            assert math.isfinite(reward), reward
+
+            metrics = self._collect_metrics()
+            if iteration == 0:
+                # A game starts with 12 drones, a hatchery and nothing else.
+                assert metrics["worker_supply"] == 12 and metrics["army_supply"] == 0, metrics
+                assert metrics["hatcheries"] == 1 and metrics["tech_buildings"] == 0, metrics
+                assert metrics["value_killed"] == 0 and metrics["value_lost"] == 0, metrics
+            terms = self._potential_terms(metrics)
+            assert all(0.0 <= term <= 1.0 for term in terms.values()), terms
+            # The reward of the steps since the last check (0 at the first one, which ends none).
+            reward = self._compute_step_reward()
+            assert math.isfinite(reward) and -3.0 <= reward <= 3.0, reward
+            assert math.isfinite(self._terminal_shaping()), self._terminal_shaping()
             self._observations_checked += 1
         except Exception as e:
             self._observation_errors.append((iteration, repr(e)))

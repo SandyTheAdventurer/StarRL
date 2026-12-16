@@ -29,7 +29,7 @@ from sc2.main import run_game
 from sc2.player import Bot, Computer
 
 from hannibal.agent import StarAgent
-from hannibal.scaffold import ACTION_IDS, Scaffold
+from hannibal.scaffold import ACTION_NAMES, Scaffold
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = Path(__file__).with_name("reward_probe.toml")
@@ -106,45 +106,43 @@ class CSVLogger:
 # One step's metrics in a one-base mid game: what Scaffold's reward reads (see
 # Scaffold._collect_metrics). Each offline scenario changes some of them in one step.
 BASELINE_METRICS = {
-    "workers": 20.0,
-    "supply_used": 30.0,          # 20 workers and 10 army supply
+    "worker_supply": 20.0,        # drones, eggs included
+    "collection_rate": 900.0,     # minerals and gas per game minute
     "hatcheries": 1.0,
-    "income_rate": 0.4,           # smoothed income, 1.0 at full saturation
-    "tech_level": 0.0,            # 0 hatchery tech, 1 Lair, 2 Hive
-    "tech_structures": 0.0,       # Lair, Hive, Spire, Greater Spire, Hydralisk Den, Infestation Pit
-    "spent_vespene": 0.0,
-    "total_damage_dealt": 0.0,
+    "army_supply": 10.0,          # units in production included
+    "tech_buildings": 1.0,        # the spawning pool
     "enemy_near_base": 0.0,       # enemy units near our townhalls
+    "value_killed": 0.0,          # resources of the enemy units and structures destroyed
+    "value_lost": 0.0,            # resources of ours lost
 }
 
-# (name, changes to BASELINE_METRICS in one step, whether the chosen action succeeded,
-# the chosen action or -1 for none)
-OFFLINE_SCENARIOS = [
-    ("nothing changes", {}, True, -1),
-    ("+1 drone", {"workers": 1, "supply_used": 1}, True, -1),
-    ("+2 army supply", {"supply_used": 2}, True, -1),
-    ("4 drones lost", {"workers": -4, "supply_used": -4}, True, -1),
-    ("10 army supply lost", {"supply_used": -10}, True, -1),
-    ("new hatchery", {"hatcheries": 1}, True, -1),
-    ("income +0.1", {"income_rate": 0.1}, True, -1),
-    ("Lair finishes", {"tech_level": 1, "tech_structures": 1}, True, -1),
-    ("Hydralisk Den finishes", {"tech_structures": 1}, True, -1),
-    ("100 gas spent", {"spent_vespene": 100}, True, -1),
-    ("50 damage dealt", {"total_damage_dealt": 50}, True, -1),
-    ("10 enemy units at our base", {"enemy_near_base": 10}, True, -1),
-    ("the chosen action failed", {}, False, ACTION_IDS["expand"]),
-    ("500 damage dealt (clipped)", {"total_damage_dealt": 500}, True, -1),
+# (name, changes to BASELINE_METRICS in one step). 10 army supply is worth 500.
+OFFLINE_SCENARIOS: list[tuple[str, dict[str, float]]] = [
+    ("nothing changes", {}),
+    ("drone ordered", {"worker_supply": 1}),
+    ("zergling pair ordered", {"army_supply": 1}),
+    ("roach ordered", {"army_supply": 2}),
+    ("income +100 a minute", {"collection_rate": 100}),
+    ("hatchery started", {"hatcheries": 1, "worker_supply": -1}),
+    ("roach warren started", {"tech_buildings": 1, "worker_supply": -1}),
+    ("10 enemy units at our base", {"enemy_near_base": 10}),
+    ("4 drones lost", {"worker_supply": -4, "value_lost": 200}),
+    ("Command Center destroyed", {"value_killed": 400}),
+    ("10 supply lost for 1000", {"army_supply": -10, "value_lost": 500, "value_killed": 1000}),
+    ("10 supply lost for 500", {"army_supply": -10, "value_lost": 500, "value_killed": 500}),
+    ("10 supply lost for 200", {"army_supply": -10, "value_lost": 500, "value_killed": 200}),
+    ("last hatchery destroyed", {"hatcheries": -1, "value_lost": 350}),
 ]
 
 
 def score_scenarios(scaffold: Scaffold) -> list[float]:
     """Scaffold's step reward for each of OFFLINE_SCENARIOS."""
     rewards = []
-    for _name, changes, action_succeeded, action_idx in OFFLINE_SCENARIOS:
+    for _name, changes in OFFLINE_SCENARIOS:
         current = dict(BASELINE_METRICS)
         for key, change in changes.items():
             current[key] += change
-        rewards.append(scaffold._shaped_reward(dict(BASELINE_METRICS), current, action_succeeded, action_idx))
+        rewards.append(scaffold._shaped_reward(dict(BASELINE_METRICS), current))
     return rewards
 
 
@@ -166,19 +164,48 @@ def weights_no_scenario_uses(scaffold: Scaffold) -> list[str]:
 
 
 def offline_reward_report(scaffold: Scaffold) -> None:
-    """Print Scaffold's reward for the made-up steps of OFFLINE_SCENARIOS, and its weights."""
-    print("[RewardProbe] offline: Scaffold's step reward for made-up steps in a one-base game")
-    print("[RewardProbe] (before the stage's shaping_scale; each step is clipped to [-3, 3])")
-    for (name, *_), reward in zip(OFFLINE_SCENARIOS, score_scenarios(scaffold)):
-        print(f"[RewardProbe]   {name:<28} {reward:+.4f}")
-
+    """Print Scaffold's reward for the made-up steps of OFFLINE_SCENARIOS, the potential
+    they start from, and the reward weights."""
     weights = scaffold._reward_weights
+    potential = scaffold._potential(BASELINE_METRICS)
+    print("[RewardProbe] offline: Scaffold's step reward for made-up steps in a one-base game")
+    print(f"[RewardProbe] (before the stage's shaping_scale; gamma = {scaffold.gamma:g}; "
+          "each step is clipped to [-3, 3])")
+    print(f"[RewardProbe] potential before each step: {potential:.4f}")
+    for name, term in scaffold._potential_terms(BASELINE_METRICS).items():
+        print(f"[RewardProbe]   {name:<12} {term:.3f} x {weights[name]:.2f} = {term * weights[name]:.4f}")
+    print("[RewardProbe] step rewards")
+    for (name, _changes), reward in zip(OFFLINE_SCENARIOS, score_scenarios(scaffold)):
+        print(f"[RewardProbe]   {name:<28} {reward:+.4f}")
+    print(f"[RewardProbe] a game's last step pays the potential back: {-potential:+.4f} here")
+    if scaffold.gamma < 1.0:
+        print(f"[RewardProbe] with gamma < 1 every step also gives up (1 - gamma) x potential, "
+              f"{(1.0 - scaffold.gamma) * potential:.4f} here")
+
     print("[RewardProbe] reward weights")
     for key in sorted(weights):
         print(f"[RewardProbe]   {key}: {weights[key]:+.4f}")
     unused = weights_no_scenario_uses(scaffold)
     if unused:
         print(f"[RewardProbe] no scenario's reward depends on: {', '.join(unused)}")
+
+
+def record_step_reward(bot, iteration: int, reward: float, action: str, succeeded: int) -> None:
+    """Keep, log and print the reward of a probe player's step `iteration`."""
+    bot.reward_stats.add(reward)
+    if bot.csv_logger is not None:
+        bot.csv_logger.log(bot.match_idx, iteration, reward, action, succeeded, bot.agent_name, bot.opponent_name)
+    print(f"[RewardProbe] iter={iteration} action={action} success={succeeded} step_reward={reward:.4f}")
+
+
+def report_game_end(bot, result) -> None:
+    """Print how a probe player's game ended: the result, the potential its last step pays
+    back, the trade balance and the step rewards."""
+    last = bot._prev_metrics or {}
+    print(f"[RewardProbe] game_result={result.name}")
+    print(f"[RewardProbe] the last step pays the potential back: {bot._terminal_shaping():+.4f}")
+    print(f"[RewardProbe] trade balance: {last.get('value_killed', 0.0) - last.get('value_lost', 0.0):+.0f} resources")
+    print(f"[RewardProbe] reward_summary: {bot.reward_stats.summary()}")
 
 
 def discover_bots() -> list[str]:
@@ -257,28 +284,15 @@ def build_scripted_probe_class(bot_class: type) -> type:
         async def on_step(self, iteration: int):
             if hasattr(bot_class, "on_step"):
                 await bot_class.on_step(self, iteration)
-            reward = self._compute_step_reward(False, -1)
-            self.reward_stats.add(reward)
-            if self.csv_logger is not None:
-                self.csv_logger.log(
-                    self.match_idx,
-                    iteration,
-                    reward,
-                    "scripted",
-                    0,
-                    self.agent_name,
-                    self.opponent_name,
-                )
-            print(
-                f"[RewardProbe] step_reward={reward:.4f} action=scripted "
-                f"iter={iteration}"
-            )
+            # The reward of the step this observation ends; the first observation ends none.
+            reward = self._compute_step_reward()
+            if iteration > 0:
+                record_step_reward(self, iteration - 1, reward, "scripted", 0)
 
         async def on_end(self, result):
             if hasattr(bot_class, "on_end"):
                 await bot_class.on_end(self, result)
-            print(f"[RewardProbe] game_result={result.name}")
-            print(f"[RewardProbe] reward_summary: {self.reward_stats.summary()}")
+            report_game_end(self, result)
 
     ScriptedRewardProbe.__name__ = f"ScriptedRewardProbe_{bot_class.__name__}"
     return ScriptedRewardProbe
@@ -293,29 +307,17 @@ class RewardProbeBot(StarAgent):
         self.opponent_name = opponent_name
         self.match_idx = match_idx
 
-    def _compute_step_reward(self, action_succeeded: bool, action_idx: int = -1) -> float:
-        reward = super()._compute_step_reward(action_succeeded, action_idx)
-        self.reward_stats.add(reward)
-        if self.csv_logger is not None:
-            self.csv_logger.log(
-                self.match_idx,
-                len(self.reward_stats.values),
-                reward,
-                str(action_idx),
-                int(bool(action_succeeded)),
-                self.agent_name,
-                self.opponent_name,
-            )
-        print(
-            f"[RewardProbe] step_reward={reward:.4f} action={action_idx} "
-            f"success={int(bool(action_succeeded))}"
-        )
+    def _compute_step_reward(self) -> float:
+        reward = super()._compute_step_reward()
+        # The reward is the last step's; there is none at the first observation.
+        if self._last_action is not None:
+            action_idx, succeeded = self._last_action
+            record_step_reward(self, self.step, reward, ACTION_NAMES[action_idx], int(succeeded))
         return reward
 
     async def on_end(self, result):
         await super().on_end(result)
-        print(f"[RewardProbe] game_result={result.name}")
-        print(f"[RewardProbe] reward_summary: {self.reward_stats.summary()}")
+        report_game_end(self, result)
 
 
 def main() -> None:
