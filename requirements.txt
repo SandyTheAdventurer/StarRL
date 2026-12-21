@@ -6,6 +6,7 @@ torch
 numpy
 matplotlib
 alag>=0.5.1
+requests
 
 # Tests
 pytest

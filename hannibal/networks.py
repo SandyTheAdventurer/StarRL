@@ -10,13 +10,16 @@ import torch.nn.functional as F
 
 
 class MLP(nn.Module):
+    """Linear layers, each hidden one followed by an optional LayerNorm and an activation.
+    SiLU by default: with ReLU, half the units of the trunk went dead in training and the
+    policy stopped telling states apart."""
     def __init__(
         self,
         input_dim,
         hidden_dim,
         output_dim,
         n_layers,
-        act=nn.ReLU,
+        act=nn.SiLU,
         layer_norm: bool = False,
         init_orthogonal: bool = False,
         output_gain: float = 1.0,
@@ -217,7 +220,7 @@ class ParameterHead(nn.Module):
         out = nn.Linear(hidden_dim, n_params)
         nn.init.orthogonal_(out.weight, 0.01)
         nn.init.zeros_(out.bias)
-        self.net = nn.Sequential(hidden, nn.ReLU(), out)
+        self.net = nn.Sequential(hidden, nn.SiLU(), out)
         self.log_std = nn.Parameter(torch.zeros(n_params))  # learnable std per param
 
     def forward(self, x):

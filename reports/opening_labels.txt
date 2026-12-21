@@ -1,0 +1,11 @@
+data/demos 165 training games
+ZERGBUILD_HATCHERY {'games': 146, 'labels': 146, 'steps': 146, 'gap_1': 0, 'gap_2': 0}
+ZERGBUILD_EXTRACTOR {'games': 165, 'labels': 184, 'steps': 184, 'gap_1': 0, 'gap_2': 0}
+ZERGBUILD_SPAWNINGPOOL {'games': 165, 'labels': 165, 'steps': 165, 'gap_1': 0, 'gap_2': 0}
+ZERGBUILD_ROACHWARREN {'games': 20, 'labels': 30, 'steps': 30, 'gap_1': 0, 'gap_2': 9}
+ZERGBUILD_SPINECRAWLER {'games': 3, 'labels': 6, 'steps': 6, 'gap_1': 0, 'gap_2': 2}
+data/run4_evening/1 10 training games
+ZERGBUILD_HATCHERY {'games': 3, 'labels': 3, 'steps': 3, 'gap_1': 0, 'gap_2': 0}
+ZERGBUILD_EXTRACTOR {'games': 2, 'labels': 8, 'steps': 8, 'gap_1': 0, 'gap_2': 6}
+ZERGBUILD_SPAWNINGPOOL {'games': 7, 'labels': 397, 'steps': 397, 'gap_1': 0, 'gap_2': 375}
+ZERGBUILD_ROACHWARREN {'games': 1, 'labels': 14, 'steps': 14, 'gap_1': 0, 'gap_2': 11}

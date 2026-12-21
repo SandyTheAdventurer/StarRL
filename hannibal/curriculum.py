@@ -37,7 +37,7 @@ DIFFICULTIES = (
 )
 RACES = ("random", "terran", "zerg", "protoss")
 AI_BUILDS = ("random", "rush", "timing", "power", "macro", "air")
-OPPONENT_KINDS = ("passive", "builtin", "scripted", "self")
+OPPONENT_KINDS = ("passive", "builtin", "scripted", "self", "teacher")
 SELF_PICKS = ("pfsp", "latest")
 PFSP_WEIGHTINGS = ("hard", "variance", "even")
 
@@ -112,6 +112,7 @@ class Curriculum:
         pfsp_memory: float = 20.0,
         scripted_bots: Collection[str] = (),
         action_names: Collection[str] | None = None,
+        teachers: Collection[str] = (),
     ):
         if not stages:
             raise ValueError("The curriculum needs at least one stage")
@@ -128,6 +129,7 @@ class Curriculum:
         # roughly the last `pfsp_memory` games against an opponent count.
         self.record_decay: float = 1.0 - 1.0 / float(pfsp_memory)
         self.scripted_bots: tuple[str, ...] = tuple(sorted(scripted_bots))
+        self.teachers: tuple[str, ...] = tuple(sorted(teachers))   # arch5's scripted teachers
         self._validate(action_names)
 
         self.stage_index: int = 0
@@ -194,6 +196,13 @@ class Curriculum:
                             f"{where}: unknown scripted bot {spec.bot!r}; "
                             f"choose from {list(self.scripted_bots)} or 'any'"
                         )
+                if spec.kind == "teacher":
+                    if not self.teachers:
+                        raise ValueError(f"{where}: teacher opponents need a list of teachers")
+                    if spec.bot != "any" and spec.bot not in self.teachers:
+                        raise ValueError(
+                            f"{where}: unknown teacher {spec.bot!r}; choose from {list(self.teachers)} or 'any'"
+                        )
 
     # ── Current stage ────────────────────────────────────────────────────────
 
@@ -234,6 +243,9 @@ class Curriculum:
         if spec.kind == "scripted":
             bot = spec.bot if spec.bot != "any" else rng.choice(self.scripted_bots)
             return Matchup(spec, bot, "random", bot=bot)
+        if spec.kind == "teacher":
+            bot = spec.bot if spec.bot != "any" else rng.choice(self.teachers)
+            return Matchup(spec, f"teacher_{bot}", "zerg", bot=bot)
         checkpoint = self.pick_snapshot(spec.pick, rng)
         return Matchup(spec, checkpoint, "zerg", checkpoint=checkpoint)
 

@@ -48,7 +48,7 @@ from hannibal.scaffold import (
 
 # Bump when the network's shape or inputs change. Checkpoints from another
 # architecture cannot be loaded; train.py keeps each architecture's runs apart.
-ARCH_VERSION = 3   # 3: one action per unit (47 actions), the clock scaled to 45 minutes
+ARCH_VERSION = 4   # 4: SiLU trunk, reward and PPO reworked (3: one action per unit)
 
 # Continuous params the policy outputs: quantity and aggression. The attack/retreat
 # position (execution params 2-3) comes from the target pointer instead.
@@ -75,15 +75,16 @@ CHECKPOINT_MODULES = (
 # PPO statistics that are totals or settings, not per-update measurements: a round
 # reports their latest value instead of their mean (see StarAgent.pop_stats).
 LATEST_VALUE_STATS = frozenset({
-    "ppo/updates_total", "ppo/updates_in_episode", "ppo/learning_rate", "ppo/loss_scale",
+    "ppo/updates_total", "ppo/updates_in_episode", "ppo/learning_rate",
 })
 
 # The reward of a game's result, added to its last step and never scaled by the stage's
-# shaping_scale. A game that reaches its time limit ends in a tie: not winning in time
-# counts against.
-WIN_REWARD = 5.0
-LOSS_REWARD = -5.0
-TIE_REWARD = -2.5
+# shaping_scale. It outweighs all of the shaping a game can earn (Scaffold's weights add
+# up to 4.75). A game that reaches its time limit ends in a tie, which counts almost as
+# a loss: running out the clock is no way out of a lost game.
+WIN_REWARD = 10.0
+LOSS_REWARD = -10.0
+TIE_REWARD = -8.0
 
 
 class StarAgent(Scaffold):
@@ -125,13 +126,15 @@ class StarAgent(Scaffold):
                 vf_coef: float = 0.5,
                 clip_range_vf: float | None = 0.2,
                 normalize_advantage: bool = True,
-                target_kl: float | None = None,
+                target_kl: float | None = 0.03,
                 gamma: float = 0.999,
-                lam: float = 0.95,
+                lam: float = 0.99,
                 clip_range: float = 0.2,
                 max_grad_norm: float = 0.5,
-                lr_schedule: str | None = None,
+                lr_schedule: str | None = "constant",
+                lr_total_updates: int = 12000,
                 lr_warmup_steps: int = 0,
+                precision: str = "bf16",
                 entropy_target: float | None = None,
                 param_supervised_coef: float = 0.1,
                 ppo_epochs: int = 3,
@@ -157,7 +160,14 @@ class StarAgent(Scaffold):
         self.fusion_dim = image_dim + resource_dim + entity_dim
         self.device = device
         print(f"Using device: {self.device}")
-        self.use_amp = self.device.startswith("cuda") and torch.cuda.is_available()
+        # Mixed precision in bfloat16, which has fp32's range: fp16 overflowed in the PPO
+        # update and needed a loss scale that kept collapsing. "fp32" turns it off.
+        if precision not in ("bf16", "fp32"):
+            raise ValueError(f"precision must be 'bf16' or 'fp32', not {precision!r}")
+        self.use_amp = (
+            precision == "bf16" and self.device.startswith("cuda") and torch.cuda.is_available()
+            and torch.cuda.is_bf16_supported()
+        )
         self.buffer_device = buffer_device
         self.compile_model = bool(compile_model)
         self.compile_backend = compile_backend
@@ -172,7 +182,7 @@ class StarAgent(Scaffold):
         self._episode_reward_count = 0
         # (action, succeeded) of the last step, whose reward the next observation settles.
         self._last_action: tuple[int, bool] | None = None
-        self.scaler = GradScaler(self.device, enabled=self.use_amp)
+        self.scaler = GradScaler(self.device, enabled=False)   # bfloat16 needs no loss scale
         self._learner = _LearnerCounters()   # shared with actors: see share_learner()
         self._ppo_updates_in_episode = 0
         self.use_critic = bool(use_critic)
@@ -185,6 +195,7 @@ class StarAgent(Scaffold):
         self.max_grad_norm = max_grad_norm
         self.ppo_update_epochs = ppo_epochs
         self.lr_schedule = lr_schedule
+        self.lr_total_updates = int(lr_total_updates)
         self.lr_warmup_steps = lr_warmup_steps
         self.entropy_target = entropy_target
         self._entropy_target_base = entropy_target
@@ -311,25 +322,20 @@ class StarAgent(Scaffold):
             self.params.extend(self.critic.parameters())
         self.optimizer = torch.optim.Adam(self.params, lr=lr)
         self._base_lr = lr
-        if self.lr_schedule is not None:
-            if self.lr_schedule == "cosine":
-                self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                    self.optimizer, T_max=2000, eta_min=lr / 10
-                )
-            elif self.lr_schedule == "linear":
-                self.scheduler = torch.optim.lr_scheduler.LinearLR(
-                    self.optimizer, start_factor=1.0, end_factor=0.1, total_iters=500
-                )
-            elif self.lr_schedule == "constant":
-                self.scheduler = None
-            else:
-                self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                    self.optimizer, T_max=2000, eta_min=lr / 10
-                )
-        else:
+        # The LR schedule counts PPO updates, about 4 a game; lr_total_updates should cover
+        # the whole run. "constant" keeps the LR.
+        if self.lr_schedule in (None, "constant"):
+            self.scheduler = None
+        elif self.lr_schedule == "cosine":
             self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                self.optimizer, T_max=2000, eta_min=lr / 10
+                self.optimizer, T_max=self.lr_total_updates, eta_min=lr / 10
             )
+        elif self.lr_schedule == "linear":
+            self.scheduler = torch.optim.lr_scheduler.LinearLR(
+                self.optimizer, start_factor=1.0, end_factor=0.1, total_iters=self.lr_total_updates
+            )
+        else:
+            raise ValueError(f"lr_schedule must be constant, cosine or linear, not {self.lr_schedule!r}")
         self.round_number = 0
 
     # The counters live in _learner so that actors sharing this agent's network (see
@@ -387,6 +393,13 @@ class StarAgent(Scaffold):
             raise ValueError(f"Unknown action names in locked_actions: {unknown}")
         self.shaping_scale = float(shaping_scale)
         self.gamma = float(gamma) if gamma is not None else self._gamma_base
+        # Returns change scale when the shaping or the discount does: start the return
+        # statistics over then. They are shared between the parallel games (share_learner),
+        # so the first game of a new stage resets them for all.
+        settings = (self.shaping_scale, self.gamma)
+        if self.return_rms.settings != settings:
+            self.return_rms.reset()
+            self.return_rms.settings = settings
         self.ent_coef = float(ent_coef)
         self._ent_coef_base = float(ent_coef)
         self._ent_coef_adaptive = float(ent_coef)
@@ -427,6 +440,7 @@ class StarAgent(Scaffold):
             "minibatch_size": self.minibatch_size,
             "seq_len": self.seq_len,
             "lr_schedule": self.lr_schedule,
+            "lr_total_updates": self.lr_total_updates,
             "lr_warmup_steps": self.lr_warmup_steps,
             "amp": self.use_amp,
             "reward_weights": dict(self._reward_weights),
@@ -520,7 +534,7 @@ class StarAgent(Scaffold):
             self.critic.eval()
 
     def _amp_autocast(self):
-        return autocast(device_type="cuda" if self.use_amp else "cpu", enabled=self.use_amp)
+        return autocast(device_type="cuda" if self.use_amp else "cpu", dtype=torch.bfloat16, enabled=self.use_amp)
 
     def _encode(self, image, resources, entities, mask):
         """Observation batch -> (fused features for the LSTM, per-entity token outputs)."""
@@ -869,13 +883,17 @@ class StarAgent(Scaffold):
         seq_len = self.seq_len
         chunks = self._sequence_chunks(T, seq_len, dones)
         chunks_per_step = max(1, minibatch_size // seq_len)
-        groups = [chunks[i:i + chunks_per_step] for i in range(0, len(chunks), chunks_per_step)]
+        target_entropy_sum = 0.0
 
-        break_out = False
+        epochs_run = 0
         for _ in range(epochs):
+            epoch_kl_sum, epoch_kl_count = 0.0, 0
             # Every rollout step is used once per epoch. Each chunk starts from the LSTM
-            # state stored at its first step, chunks stay in chronological order, and
-            # minibatch_size // seq_len chunks are accumulated per optimizer step.
+            # state stored at its first step, so the chunks are shuffled freely, and
+            # minibatch_size // seq_len of them are accumulated per optimizer step.
+            order = torch.randperm(len(chunks)).tolist()
+            shuffled = [chunks[i] for i in order]
+            groups = [shuffled[i:i + chunks_per_step] for i in range(0, len(shuffled), chunks_per_step)]
             for group in groups:
                 group_steps = sum(end - start for start, end in group)
                 self.optimizer.zero_grad()
@@ -909,7 +927,7 @@ class StarAgent(Scaffold):
                     mb_adv    = advantages[sl]
                     mb_ret    = returns_norm[sl]
 
-                    with autocast(device_type="cuda" if self.use_amp else "cpu", enabled=self.use_amp):
+                    with self._amp_autocast():
                         mlp_out = self.mlp(lstm_out)
                         type_logits, action_logits_list = self.factorized_action_head(mlp_out)
                         # Build every distribution in fp32, as choose_action does, so the
@@ -976,7 +994,10 @@ class StarAgent(Scaffold):
                         target_entropy = target_dist.entropy()
 
                         log_probs_new = type_log_probs + action_log_prob + target_log_prob
-                        entropies = type_entropy + action_entropy + target_entropy
+                        # The entropy bonus leaves the target pointer out: rewarding its
+                        # entropy pushed it off "no target" (the scripted default) onto
+                        # random enemy units.
+                        entropies = type_entropy + action_entropy
                         if self.use_critic:
                             new_values = self.critic(lstm_out).squeeze(-1).float()
                         else:
@@ -1058,9 +1079,6 @@ class StarAgent(Scaffold):
 
                     with torch.no_grad():
                         approx_kl = (mb_oldlp - log_probs_new).mean()
-                        if self.target_kl is not None and approx_kl > 1.5 * self.target_kl:
-                            break_out = True
-                            break
                         clip_frac = (ratios - 1.0).abs().gt(eps_clip).float().mean()
                         if self.use_critic:
                             ret_var = mb_ret.var(unbiased=False)
@@ -1075,32 +1093,29 @@ class StarAgent(Scaffold):
 
                     # Weight by chunk length so the step averages over all steps in the group.
                     weighted_loss = loss * ((end - start) / group_steps)
-                    if self.use_amp:
-                        self.scaler.scale(weighted_loss).backward()
-                    else:
-                        weighted_loss.backward()
+                    weighted_loss.backward()
 
                     mb_count += 1
                     policy_loss_sum += float(policy_loss.detach().cpu())
                     value_loss_sum += float(value_loss.detach().cpu())
                     entropy_sum += float(entropy_bonus.detach().cpu())
+                    target_entropy_sum += float(target_entropy.mean().detach().cpu())
                     total_loss_sum += float(loss.detach().cpu())
                     approx_kl_sum += float(approx_kl.detach().cpu())
+                    epoch_kl_sum += float(approx_kl.detach().cpu()) * (end - start)
+                    epoch_kl_count += end - start
                     clip_frac_sum += float(clip_frac.detach().cpu())
                     param_sup_loss_sum += float(param_supervised_loss.detach().cpu())
 
-                if break_out:
-                    break
-                if self.use_amp:
-                    self.scaler.unscale_(self.optimizer)
-                    grad_norms.append(torch.nn.utils.clip_grad_norm_(self.params, max_norm=self.max_grad_norm))
-                    self.scaler.step(self.optimizer)
-                    self.scaler.update()
-                else:
-                    grad_norms.append(torch.nn.utils.clip_grad_norm_(self.params, max_norm=self.max_grad_norm))
-                    self.optimizer.step()
+                grad_norms.append(torch.nn.utils.clip_grad_norm_(self.params, max_norm=self.max_grad_norm))
+                self.optimizer.step()
 
-            if break_out:
+            # The first epoch always runs, so every rollout is learned from once, even if
+            # the other games' updates made it a little stale. Later epochs stop once the
+            # policy has moved target_kl away from the one that played the rollout.
+            epochs_run += 1
+            epoch_kl = epoch_kl_sum / max(1, epoch_kl_count)
+            if self.target_kl is not None and epoch_kl > self.target_kl:
                 break
 
         self._ppo_updates_total += 1
@@ -1120,6 +1135,7 @@ class StarAgent(Scaffold):
             "ppo/policy_loss": policy_loss_sum / denom,
             "ppo/value_loss": value_loss_sum / denom,
             "ppo/entropy": entropy_sum / denom,
+            "ppo/target_entropy": target_entropy_sum / denom,
             "ppo/total_loss": total_loss_sum / denom,
             "ppo/approx_kl": approx_kl_sum / denom,
             "ppo/clip_frac": clip_frac_sum / denom,
@@ -1132,16 +1148,14 @@ class StarAgent(Scaffold):
             "ppo/updates_in_episode": float(self._ppo_updates_in_episode),
             "ppo/learning_rate": float(self.scheduler.get_last_lr()[0]) if self.scheduler is not None else self._base_lr,
             "ppo/minibatches": float(mb_count),
+            "ppo/epochs": float(epochs_run),
         }
         if grad_norms:
-            # Measured after unscale_, so these are true norms. A step that AMP skipped for
-            # overflowing has a non-finite norm: leave those out, the loss scale shows them.
+            # A non-finite norm (a step that blew up) is left out of the mean.
             norms = torch.stack(grad_norms).float()
             norms = norms[torch.isfinite(norms)]
             if norms.numel():
                 stats["ppo/grad_norm"] = float(norms.mean())
-        if self.use_amp:
-            stats["ppo/loss_scale"] = float(self.scaler.get_scale())
         self._update_stats.append(dict(stats))
 
         self.rollout_buffer.reset()
@@ -1156,7 +1170,8 @@ class StarAgent(Scaffold):
         self._last_action = None
         self._reset_lstm_state()
         self.reset_cumulative_stats()
-        self._pending_update = False
+        # The buffer carries over from the last game; if it filled then, update now.
+        self._pending_update = len(self.rollout_buffer) >= self.rollout_size
         self.step = 0
         self._ppo_updates_in_episode = 0
 
@@ -1240,10 +1255,8 @@ class StarAgent(Scaffold):
             final_reward = LOSS_REWARD
         else:
             final_reward = TIE_REWARD
-        # The last step's reward: the result, and the shaping that pays the potential back
-        # (Scaffold._terminal_shaping), so that a game's shaping adds up to -Φ(start).
-        terminal_shaping = self._terminal_shaping()
-        last_reward = final_reward + self.shaping_scale * terminal_shaping
+        # The last step's reward is the result; nothing of the shaping is paid back.
+        last_reward = final_reward
         if self._last_action is not None:
             self._log_step(self.step, *self._last_action, last_reward)
 
@@ -1261,7 +1274,7 @@ class StarAgent(Scaffold):
             "env/final_reward": float(final_reward),
             # Φ and the trade balance at the last observation: how the game went apart
             # from its result.
-            "env/final_potential": -terminal_shaping,
+            "env/final_potential": self.final_potential(),
             "env/trade_balance": last_metrics.get("value_killed", 0.0) - last_metrics.get("value_lost", 0.0),
             "env/episode_avg_reward": float(episode_reward_sum / episode_reward_count),
             "env/result": float(1 if result == Result.Victory else 0),
@@ -1270,6 +1283,6 @@ class StarAgent(Scaffold):
         }
         self._episode_reward_sum = 0.0
         self._episode_reward_count = 0
-        self._pending_update = False
-        if self.train_mode and len(self.rollout_buffer.rewards) > 0:
-            self.ppo_update(bootstrap_value=torch.tensor(0.0, device=self.device), minibatch_size=self.minibatch_size, epochs=self.ppo_update_epochs)
+        # The finished game stays in the buffer, its last step marked done, and the next
+        # game's steps follow it: PPO updates only on full rollouts of rollout_size steps,
+        # never on a game's leftover. A due update runs at the next game's first step.

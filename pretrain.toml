@@ -1,0 +1,136 @@
+# Imitation pretraining for arch5 (see the arch5 design document).
+# Run with: SC2PATH=$PWD/StarCraftII python3 pretrain.py
+#
+# tasks: the stages to run, one after another:
+#   "record"   play teacher games into the demo ring
+#   "imitate"  train the network on the ring
+#   "dagger"   label student games and train on accumulated corrections
+#   "evaluate" test candidates in validation-score order and gate PPO on wins
+#   "rl"       PPO from the imitation weights
+# Reuse the untouched demonstration ring. Corrections go to a separate directory.
+tasks = ["imitate", "dagger", "evaluate", "rl"]
+
+[record]
+# Teachers to record, by their `name` (hannibal/teachers/__init__.py lists them).
+# muta_ling_bane is left out until it wins about half its games against VeryHard.
+teachers = ["speedling_flood", "macro_hlb", "roach_timing", "lategame", "ravager_allin"]
+games = 180                # games to record in this run
+parallel_games = 6         # games at a time; each takes about 1.7 GB of RAM
+time_limit_minutes = 45    # AI Arena's game length
+# "ladder" means every installed ladder map; or list map names.
+maps = ["ladder"]
+seed = 21
+# strict: an invalid command stops the game with an error (for writing teachers).
+# Otherwise invalid commands are skipped and counted in the recording's stats.
+strict = false
+
+# How often each teacher is picked (default 1): the stronger ones, by the Dec 19 matrix,
+# twice as often.
+[record.teacher_weights]
+speedling_flood = 2.0
+macro_hlb = 2.0
+roach_timing = 2.0
+lategame = 1.0
+ravager_allin = 1.0
+
+# Opponents, picked at random by weight. difficulty is a python-sc2 Difficulty name;
+# race random, terran, zerg or protoss; build random, rush, timing, power, macro or air.
+[[record.opponents]]
+difficulty = "Medium"
+race = "random"
+build = "random"
+weight = 0.1
+
+[[record.opponents]]
+difficulty = "Hard"
+race = "random"
+build = "random"
+weight = 0.1
+
+[[record.opponents]]
+difficulty = "Harder"
+race = "random"
+build = "random"
+weight = 0.1
+
+[[record.opponents]]
+difficulty = "VeryHard"
+race = "random"
+build = "random"
+weight = 0.4
+
+[[record.opponents]]
+difficulty = "CheatVision"
+race = "random"
+build = "random"
+weight = 0.15
+
+[[record.opponents]]
+difficulty = "CheatMoney"
+race = "random"
+build = "random"
+weight = 0.15
+
+[data]
+dir = "data/demos"
+ring_gb = 6.0              # the oldest recordings are deleted past this size
+held_out_per_teacher = 3   # the first games of each teacher, kept for validation
+
+[imitation]
+out_dir = "checkpoints/arch5/run4"   # clean teachers, from scratch
+batch_size = 4             # sequences per update
+seq_len = 32               # steps per sequence that get a gradient
+burn_in = 16               # steps before them that only warm up the LSTM
+lr = 3e-4
+pool_games = 5             # games held in RAM (250 to 450 MB each); no games run meanwhile
+swap_every = 8             # updates between swapping one of them for another game
+updates = 60000
+validate_every = 1000
+validation_batches = 20
+checkpoint_every = 1000
+patience = 15              # validations without improvement before stopping
+resume = true
+start_fraction = 0.10
+opening_fraction = 0.20
+style_dropout = 0.25
+correction_fraction = 0.30
+correction_repeat_window = 4 # nearby repeated requests for the same tech count as one label
+init_from = ""            # weights to start from; empty: from scratch
+
+[dagger]
+rounds = 2
+games = 10
+parallel_games = 2
+time_limit_minutes = 12
+dir = "data/corrections_run4"
+updates = 4000
+lr = 5e-5
+
+[evaluate]
+checkpoint = "checkpoints/arch5/run4/imitation_best.pt"
+games = 80
+parallel_games = 2
+time_limit_minutes = 30
+styles = ["none"]
+# Minimum counts of wins over 20 games per difficulty before launching PPO.
+minimum_wins = { Easy = 19, Medium = 16, Hard = 12, VeryHard = 6 }
+greedy = false
+[[evaluate.opponents]]
+difficulty = "Easy"
+race = "random"
+build = "random"
+
+[[evaluate.opponents]]
+difficulty = "Medium"
+race = "random"
+build = "random"
+
+[[evaluate.opponents]]
+difficulty = "Hard"
+race = "random"
+build = "random"
+
+[[evaluate.opponents]]
+difficulty = "VeryHard"
+race = "random"
+build = "random"

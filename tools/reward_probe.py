@@ -28,7 +28,7 @@ from sc2.data import Difficulty, Race
 from sc2.main import run_game
 from sc2.player import Bot, Computer
 
-from hannibal.agent import StarAgent
+from hannibal.agent import LOSS_REWARD, TIE_REWARD, WIN_REWARD, StarAgent
 from hannibal.scaffold import ACTION_NAMES, Scaffold
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -107,30 +107,36 @@ class CSVLogger:
 # Scaffold._collect_metrics). Each offline scenario changes some of them in one step.
 BASELINE_METRICS = {
     "worker_supply": 20.0,        # drones, eggs included
-    "collection_rate": 900.0,     # minerals and gas per game minute
+    "idle_workers": 0.0,
     "hatcheries": 1.0,
-    "army_supply": 10.0,          # units in production included
-    "tech_buildings": 1.0,        # the spawning pool
-    "enemy_near_base": 0.0,       # enemy units near our townhalls
+    "army_value": 500.0,          # resources in army units and upgrades
+    "tech_level": 0.0,            # 1 with a Lair, 2 with a Hive
+    "bank": 200.0,                # unspent minerals plus gas
+    "supply_blocked": 0.0,
+    "enemy_near_base": 0.0,       # enemy combat units near our townhalls
     "value_killed": 0.0,          # resources of the enemy units and structures destroyed
+    "value_killed_economy": 0.0,  # of which workers and townhalls
     "value_lost": 0.0,            # resources of ours lost
 }
 
-# (name, changes to BASELINE_METRICS in one step). 10 army supply is worth 500.
+# (name, changes to BASELINE_METRICS in one step).
 OFFLINE_SCENARIOS: list[tuple[str, dict[str, float]]] = [
     ("nothing changes", {}),
-    ("drone ordered", {"worker_supply": 1}),
-    ("zergling pair ordered", {"army_supply": 1}),
-    ("roach ordered", {"army_supply": 2}),
-    ("income +100 a minute", {"collection_rate": 100}),
-    ("hatchery started", {"hatcheries": 1, "worker_supply": -1}),
-    ("roach warren started", {"tech_buildings": 1, "worker_supply": -1}),
+    ("drone ordered", {"worker_supply": 1, "bank": -50}),
+    ("4 drones go idle", {"idle_workers": 4}),
+    ("zergling pair ordered", {"army_value": 50, "bank": -50}),
+    ("roach ordered", {"army_value": 100, "bank": -100}),
+    ("1000 resources banked", {"bank": 1000}),
+    ("supply blocked", {"supply_blocked": 1}),
+    ("hatchery started", {"hatcheries": 1, "worker_supply": -1, "bank": -300}),
+    ("lair finished", {"tech_level": 1}),
     ("10 enemy units at our base", {"enemy_near_base": 10}),
     ("4 drones lost", {"worker_supply": -4, "value_lost": 200}),
-    ("Command Center destroyed", {"value_killed": 400}),
-    ("10 supply lost for 1000", {"army_supply": -10, "value_lost": 500, "value_killed": 1000}),
-    ("10 supply lost for 500", {"army_supply": -10, "value_lost": 500, "value_killed": 500}),
-    ("10 supply lost for 200", {"army_supply": -10, "value_lost": 500, "value_killed": 200}),
+    ("4 enemy workers killed", {"value_killed": 200, "value_killed_economy": 200}),
+    ("Command Center destroyed", {"value_killed": 400, "value_killed_economy": 400}),
+    ("army worth 1000 lost for 2000", {"army_value": -1000, "value_lost": 1000, "value_killed": 2000}),
+    ("army worth 1000 lost for 1000", {"army_value": -1000, "value_lost": 1000, "value_killed": 1000}),
+    ("army worth 1000 lost for 400", {"army_value": -1000, "value_lost": 1000, "value_killed": 400}),
     ("last hatchery destroyed", {"hatcheries": -1, "value_lost": 350}),
 ]
 
@@ -169,18 +175,17 @@ def offline_reward_report(scaffold: Scaffold) -> None:
     weights = scaffold._reward_weights
     potential = scaffold._potential(BASELINE_METRICS)
     print("[RewardProbe] offline: Scaffold's step reward for made-up steps in a one-base game")
-    print(f"[RewardProbe] (before the stage's shaping_scale; gamma = {scaffold.gamma:g}; "
-          "each step is clipped to [-3, 3])")
+    print("[RewardProbe] (before the stage's shaping_scale; each step is clipped to [-3, 3])")
     print(f"[RewardProbe] potential before each step: {potential:.4f}")
     for name, term in scaffold._potential_terms(BASELINE_METRICS).items():
         print(f"[RewardProbe]   {name:<12} {term:.3f} x {weights[name]:.2f} = {term * weights[name]:.4f}")
     print("[RewardProbe] step rewards")
     for (name, _changes), reward in zip(OFFLINE_SCENARIOS, score_scenarios(scaffold)):
-        print(f"[RewardProbe]   {name:<28} {reward:+.4f}")
-    print(f"[RewardProbe] a game's last step pays the potential back: {-potential:+.4f} here")
-    if scaffold.gamma < 1.0:
-        print(f"[RewardProbe] with gamma < 1 every step also gives up (1 - gamma) x potential, "
-              f"{(1.0 - scaffold.gamma) * potential:.4f} here")
+        print(f"[RewardProbe]   {name:<32} {reward:+.4f}")
+    most = sum(weights[name] for name in scaffold._potential_terms(BASELINE_METRICS))
+    print(f"[RewardProbe] a game's shaping adds up to Φ(end) - Φ(start), at most {most:.2f}; "
+          f"nothing is paid back at the end")
+    print(f"[RewardProbe] the result, unscaled: win {WIN_REWARD:+.1f}, tie {TIE_REWARD:+.1f}, loss {LOSS_REWARD:+.1f}")
 
     print("[RewardProbe] reward weights")
     for key in sorted(weights):
@@ -203,7 +208,7 @@ def report_game_end(bot, result) -> None:
     back, the trade balance and the step rewards."""
     last = bot._prev_metrics or {}
     print(f"[RewardProbe] game_result={result.name}")
-    print(f"[RewardProbe] the last step pays the potential back: {bot._terminal_shaping():+.4f}")
+    print(f"[RewardProbe] potential at the end: {bot.final_potential():+.4f}")
     print(f"[RewardProbe] trade balance: {last.get('value_killed', 0.0) - last.get('value_lost', 0.0):+.0f} resources")
     print(f"[RewardProbe] reward_summary: {bot.reward_stats.summary()}")
 

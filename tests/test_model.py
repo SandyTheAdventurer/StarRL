@@ -263,6 +263,17 @@ def test_ppo_update_trains_every_part_of_the_network():
         assert all(torch.isfinite(a).all() for a in after), f"{name} has non-finite weights"
 
 
+def test_target_kl_stops_later_epochs_but_never_the_first():
+    agent = make_agent(target_kl=1e-9)
+    fill_rollout(agent, 256, done_at={100})
+    stats = agent.ppo_update(epochs=3, bootstrap_value=torch.tensor(0.0), minibatch_size=128)
+    assert stats["ppo/epochs"] == 1.0
+    assert stats["ppo/minibatches"] == 5        # the whole first epoch
+    agent = make_agent(target_kl=None)
+    fill_rollout(agent, 256, done_at={100})
+    assert agent.ppo_update(epochs=3, bootstrap_value=torch.tensor(0.0), minibatch_size=128)["ppo/epochs"] == 3.0
+
+
 def test_pop_stats_reports_a_rounds_updates_once():
     agent = make_agent()
     updates = []
@@ -321,6 +332,43 @@ def test_apply_curriculum():
     assert agent.gamma == default_gamma     # a stage without gamma restores the default
     with pytest.raises(ValueError, match="build_death_star"):
         agent.apply_curriculum(shaping_scale=1.0, ent_coef=0.05, locked_actions=["build_death_star"])
+
+
+def test_a_new_stage_resets_the_return_statistics():
+    """Returns change scale with the shaping and the discount, so a stage that changes
+    either starts the return statistics over, once for every agent sharing them."""
+    agent = make_agent()
+    actor = make_agent(seed=1)
+    actor.share_learner(agent)
+    agent.apply_curriculum(shaping_scale=1.0, ent_coef=0.05, gamma=0.999)
+    agent.return_rms.update(torch.randn(500) * 3 + 1)
+    count = agent.return_rms.count
+    actor.apply_curriculum(shaping_scale=1.0, ent_coef=0.05, gamma=0.999)   # same stage
+    assert agent.return_rms.count == count
+    actor.apply_curriculum(shaping_scale=0.75, ent_coef=0.012, gamma=0.9995)  # promoted
+    assert agent.return_rms.count < 1.0 and float(agent.return_rms.mean) == 0.0
+    agent.return_rms.update(torch.randn(100))
+    agent.apply_curriculum(shaping_scale=0.75, ent_coef=0.012, gamma=0.9995)
+    assert agent.return_rms.count > 100      # the second agent's first game: no reset again
+
+
+def test_a_crashed_game_leaves_the_finished_ones_in_the_buffer():
+    agent = make_agent()
+    fill_rollout(agent, 50, done_at={29})
+    agent.rollout_buffer.drop_unfinished()
+    buffer = agent.rollout_buffer
+    assert len(buffer) == 30 and float(buffer.dones[-1]) == 1.0
+    assert all(len(values) == 30 for values in vars(buffer).values() if isinstance(values, list))
+    fill_rollout(agent, 10)
+    agent.rollout_buffer.drop_unfinished()
+    assert len(agent.rollout_buffer) == 30
+
+
+def test_precision_is_bf16_or_fp32():
+    assert make_agent(precision="fp32").use_amp is False
+    assert make_agent().use_amp is False        # no mixed precision on the CPU
+    with pytest.raises(ValueError, match="precision"):
+        make_agent(precision="fp16")
 
 
 # ── Observation helpers ──────────────────────────────────────────────────────

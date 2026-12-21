@@ -1,15 +1,25 @@
 """What PPO trains on: the rollout buffer StarAgent fills during games, and the running
 statistics that normalize returns for the critic."""
 
+from typing import Any
+
 import torch
 
 
 class RunningMeanStd:
     """Running mean and variance of a stream of values, merged batch by batch."""
     def __init__(self, epsilon: float = 1e-4):
+        self.epsilon = float(epsilon)
+        # What the returns were computed under (StarAgent.apply_curriculum keeps the
+        # stage's shaping_scale and gamma here); None until set.
+        self.settings: tuple[float, float] | None = None
+        self.reset()
+
+    def reset(self):
+        """Forget every value seen, in place (agents share this object)."""
         self.mean = torch.zeros((), dtype=torch.float64)
         self.var = torch.ones((), dtype=torch.float64)
-        self.count = float(epsilon)
+        self.count = self.epsilon
 
     def update(self, x: torch.Tensor):
         if x.numel() == 0:
@@ -37,13 +47,16 @@ class RunningMeanStd:
         var = self.var.to(dtype=x.dtype, device=x.device)
         return (x - mean) / torch.sqrt(var + eps)
 
-    def state_dict(self) -> dict[str, float]:
-        return {"mean": float(self.mean), "var": float(self.var), "count": float(self.count)}
+    def state_dict(self) -> dict[str, Any]:
+        return {"mean": float(self.mean), "var": float(self.var), "count": float(self.count),
+                "settings": list(self.settings) if self.settings is not None else None}
 
-    def load_state_dict(self, state: dict[str, float]):
+    def load_state_dict(self, state: dict[str, Any]):
         self.mean = torch.tensor(state["mean"], dtype=torch.float64)
         self.var = torch.tensor(state["var"], dtype=torch.float64)
         self.count = float(state["count"])
+        settings = state.get("settings")
+        self.settings = tuple(settings) if settings is not None else None
 
 
 class RolloutBuffer:
@@ -79,6 +92,15 @@ class RolloutBuffer:
 
     def __len__(self):
         return len(self.rewards)
+
+    def drop_unfinished(self):
+        """Drop the steps after the last finished game (a game that crashed, say), so they
+        are never joined to the next game's. Finished games stay."""
+        done_at = [i for i, done in enumerate(self.dones) if float(done) > 0.5]
+        keep = done_at[-1] + 1 if done_at else 0
+        for name, values in vars(self).items():
+            if isinstance(values, list):
+                del values[keep:]
 
     def add_policy_extras(self, action_type: int, action_local: int, target: int,
                           action_params=None, param_log_prob=None, param_target=None):

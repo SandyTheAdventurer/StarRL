@@ -12,7 +12,8 @@ import pytest
 
 from hannibal.curriculum import Curriculum, Matchup
 
-TRAIN_TOML = Path(__file__).resolve().parents[1] / "train.toml"
+TRAIN_TOML = Path(__file__).resolve().parents[1] / "train.toml"            # arch5
+ARCH4_TOML = Path(__file__).resolve().parents[1] / "train_arch4.toml"
 # Class names of opponents.SCRIPTED_BOTS (not imported: that loads sc2 and every bot).
 SCRIPTED_BOTS = [
     "Hydralisk", "BroodlordBot", "ZergRushBot", "CannonRushBot", "ThreebaseVoidrayBot",
@@ -63,10 +64,27 @@ def play(curriculum, results, rng=None):
 
 # ── train.toml ───────────────────────────────────────────────────────────────
 
-def test_train_toml_is_a_valid_curriculum():
+def test_train_toml_is_a_valid_arch5_curriculum():
+    from hannibal.rl5 import ACTION_NAMES
+    from hannibal.teachers import TEACHERS
+
+    curriculum = Curriculum.from_toml(TRAIN_TOML, scripted_bots=SCRIPTED_BOTS, action_names=ACTION_NAMES,
+                                      teachers=TEACHERS)
+    stages = curriculum.stages
+    assert all(s.promote_win_rate is not None for s in stages[:-1])
+    assert stages[-1].promote_win_rate is None
+    shaping = [s.shaping_scale for s in stages]
+    assert shaping == sorted(shaping, reverse=True), "shaping only fades"
+    gammas = [s.gamma for s in stages]
+    assert gammas == sorted(gammas), "the horizon only grows"
+    assert any(o.kind == "teacher" for o in stages[-1].opponents)
+    assert not any(o.kind == "self" for o in stages[0].opponents)
+
+
+def test_arch4_train_toml_is_a_valid_curriculum():
     from hannibal.scaffold import ACTION_IDS
 
-    curriculum = Curriculum.from_toml(TRAIN_TOML, scripted_bots=SCRIPTED_BOTS, action_names=ACTION_IDS)
+    curriculum = Curriculum.from_toml(ARCH4_TOML, scripted_bots=SCRIPTED_BOTS, action_names=ACTION_IDS)
     stages = curriculum.stages
     assert len(stages) >= 3
     assert [o.kind for o in stages[0].opponents] == ["passive"], "learning starts against an idle bot"

@@ -41,7 +41,7 @@ def run_ladder_game(bot):
         realtime=args.RealTime,
         portconfig=portconfig,
     )
-    result = asyncio.get_event_loop().run_until_complete(game)
+    result = asyncio.run(game)
     return result, args.OpponentId
 
 

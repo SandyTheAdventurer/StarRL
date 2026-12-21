@@ -1,9 +1,9 @@
 # Settings for play.py: play a trained checkpoint against an opponent.
 
 # Must come from the current architecture: train.py writes them to
-# checkpoints/arch3/. Older checkpoints (e.g. hannibal_v53.pt) no longer load.
+# checkpoints/arch4/. Older checkpoints (e.g. hannibal_v53.pt) no longer load.
 # aiarena/build.py packs this checkpoint into the AI Arena upload.
-checkpoint = "checkpoints/arch3/hannibal_v1.pt"
+checkpoint = "checkpoints/arch4/hannibal_v1.pt"
 map = "CeruleanFallLE"
 episodes = 1
 time_limit_minutes = 45   # AI Arena's game length

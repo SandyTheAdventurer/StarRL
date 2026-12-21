@@ -22,7 +22,7 @@ from ladder import run_ladder_game  # pyright: ignore[reportImplicitRelativeImpo
 bot = Bot(Race.Zerg, CompetitiveBot())
 
 if __name__ == "__main__":
-    if "--LadderServer" in sys.argv:
+    if "--LadderServer" in sys.argv or "--GamePort" in sys.argv:
         print("Starting ladder game...")
         result, opponent_id = run_ladder_game(bot)
         print(result, "against opponent", opponent_id)

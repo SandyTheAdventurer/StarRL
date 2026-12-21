@@ -22,17 +22,16 @@ import tomllib
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import matplotlib.pyplot as plt
 from alag import ALAG
 from sc2.data import AIBuild, Difficulty, Race, Result
 from sc2.player import Bot, Computer
 
-from hannibal.agent import ARCH_VERSION, StarAgent
-from hannibal.curriculum import LADDER_MAPS, Curriculum, Matchup, Stage
+from hannibal.curriculum import LADDER_MAPS, Curriculum, Matchup, Stage, builtin_name
 from hannibal.evaluation import evaluate_agent, plot_radar_chart, update_elo
 from hannibal.games import allow_concurrent_games, kill_all_games, play_game
-from hannibal.scaffold import ACTION_IDS
 from opponents import SCRIPTED_BOTS
 from opponents.terran.noop_bot import NoopBot
 
@@ -81,12 +80,49 @@ logger.addHandler(handler)
 
 
 TRAIN_CONFIG_PATH = Path(__file__).with_name("train.toml")
+
+
+def _load_config():
+    with TRAIN_CONFIG_PATH.open("rb") as f:
+        return tomllib.load(f)
+
+
+# [model] in train.toml: which architecture trains. 4 is the arch4 PPO bot (StarAgent,
+# from scratch); 5 is the command network (hannibal/rl5.py), which starts from the
+# imitation checkpoint init_from and plays the scripted teachers as opponents too.
+MODEL = dict(_load_config().get("model", {}))
+_unknown_model = sorted(set(MODEL) - {"arch", "init_from", "run"})
+if _unknown_model:
+    raise ValueError(f"{TRAIN_CONFIG_PATH.name}, [model]: unknown settings {_unknown_model}")
+if int(MODEL.get("arch", 4)) == 5:
+    from hannibal.rl5 import ACTION_NAMES, ARCH_VERSION
+    from hannibal.rl5 import CommandAgent as AgentClass
+    from hannibal.teachers import TEACHERS
+    if not MODEL.get("init_from"):
+        raise ValueError(f"{TRAIN_CONFIG_PATH.name}, [model]: arch 5 needs init_from, the imitation checkpoint")
+else:
+    from hannibal.agent import ARCH_VERSION
+    from hannibal.agent import StarAgent as AgentClass
+    from hannibal.scaffold import ACTION_IDS as ACTION_NAMES
+    TEACHERS = {}  # pyright: ignore[reportConstantRedefinition]
+
+
+def _make_agent(**kwargs):
+    """A StarAgent or a CommandAgent, by [model] arch."""
+    if ARCH_VERSION == 5:
+        kwargs["init_from"] = MODEL["init_from"]
+    return AgentClass(**kwargs)
+
 # Each model architecture trains its own line: old checkpoints can't be loaded into a
 # new architecture, and Elo/round history from one line doesn't carry to the next.
-CHKPT_DIR = Path("checkpoints") / f"arch{ARCH_VERSION}"
+RUN = MODEL.get("run", "")
+if RUN and not RUN.replace("_", "").isalnum():
+    raise ValueError("model.run must be an alphanumeric run name")
+LINE = f"arch{ARCH_VERSION}" + (f"_{RUN}" if RUN else "")
+CHKPT_DIR = Path("checkpoints") / LINE
 MAPS_DIR = Path("StarCraftII/maps")
-ELO_RATINGS_PATH = Path(f"elo_ratings_arch{ARCH_VERSION}.json")
-TRAINING_STATE_PATH = Path(f"training_state_arch{ARCH_VERSION}.json")
+ELO_RATINGS_PATH = Path(f"elo_ratings_{LINE}.json")
+TRAINING_STATE_PATH = Path(f"training_state_{LINE}.json")
 # train.toml's [logging] settings, with their defaults.
 LOGGING_DEFAULTS = {
     "group": "hannibal",
@@ -223,6 +259,7 @@ def _save_training_state(
     curriculum,
     alag_experiment,
     milestones,
+    results_by_opponent=None,
 ):
     state = {
         "round_num": round_num,
@@ -236,6 +273,7 @@ def _save_training_state(
         "curriculum": curriculum.state_dict(),
         "alag_experiment": alag_experiment,
         "milestones": sorted(milestones),
+        "results_by_opponent": {label: list(results) for label, results in (results_by_opponent or {}).items()},
     }
     with TRAINING_STATE_PATH.open("w") as f:
         json.dump(state, f, indent=2, sort_keys=True)
@@ -248,9 +286,23 @@ def _load_training_state():
         return json.load(f)
 
 
-def _load_config():
-    with TRAIN_CONFIG_PATH.open("rb") as f:
-        return tomllib.load(f)
+# The [ppo] settings of train.toml, passed to the agent as they are.
+PPO_SETTINGS = (
+    "lr", "lam", "target_kl", "clip_range", "max_grad_norm", "ppo_epochs", "vf_coef",
+    "lr_schedule", "lr_total_updates", "precision", "rollout_size", "minibatch_size",
+)
+if ARCH_VERSION == 5:
+    PPO_SETTINGS += ("seq_len",  # pyright: ignore[reportConstantRedefinition]
+                      "kl_coef_start", "kl_coef_end", "kl_decay_updates", "critic_warmup_updates",
+                     "free_style_fraction")
+
+
+def _ppo_settings(config) -> dict[str, Any]:
+    ppo = dict(config.get("ppo", {}))
+    unknown = sorted(set(ppo) - set(PPO_SETTINGS))
+    if unknown:
+        raise ValueError(f"{TRAIN_CONFIG_PATH.name}, [ppo]: unknown settings {unknown}; expected {list(PPO_SETTINGS)}")
+    return ppo
 
 
 def _stage_maps(curriculum):
@@ -285,7 +337,7 @@ class Slot:
     first time a self-play game needs it."""
 
     index: int
-    agent: StarAgent
+    agent: Any
     bot: Bot
     scipio: Bot | None = None
 
@@ -312,12 +364,16 @@ def _make_opponent(matchup: Matchup, slot: Slot):
         assert matchup.bot is not None
         race, bot_class = SCRIPTED_BOTS[matchup.bot]
         return Bot(race, bot_class(), name=matchup.bot)
+    if spec.kind == "teacher":
+        assert matchup.bot is not None
+        teacher = TEACHERS[matchup.bot](seed=random.randrange(2**31), strict=False)
+        return Bot(Race.Zerg, teacher, name=matchup.name)
     assert matchup.checkpoint is not None
     if slot.scipio is None:
-        scipio_agent = StarAgent(train_mode=False, name="Scipio", compile_model=True)
+        scipio_agent = _make_agent(train_mode=False, name="Scipio", compile_model=True)
         slot.scipio = Bot(Race.Zerg, scipio_agent, name="Scipio")
     scipio_agent = slot.scipio.ai
-    assert isinstance(scipio_agent, StarAgent)
+    assert isinstance(scipio_agent, AgentClass)
     scipio_agent.load_checkpoint(CHKPT_DIR / matchup.checkpoint, load_optimizer=False, load_scheduler=False)
     return slot.scipio
 
@@ -421,20 +477,58 @@ METRIC_VIEWS = {
 }
 
 
-def _set_up_layout(tracker):
+# Per-opponent charts: every game's result (1 win, 0.5 tie, 0 loss) at its round, and
+# the win rate over the last OPPONENT_WINDOW games against that opponent.
+OPPONENT_WINDOW = 20
+RESULTS_BY_OPPONENT = "results by opponent"
+WIN_RATE_BY_OPPONENT = "win rate by opponent"
+
+
+def _opponent_label(matchup) -> str:
+    """The name a game's opponent is charted under: self-play snapshots are one."""
+    return "self-play" if matchup.spec.kind == "self" else matchup.name
+
+
+def _opponent_labels(curriculum) -> list[str]:
+    """Every opponent name the curriculum can play, in stage order."""
+    labels = []
+    for stage in curriculum.stages:
+        for spec in stage.opponents:
+            if spec.kind == "passive":
+                names = ["Passive"]
+            elif spec.kind == "builtin":
+                names = [builtin_name(spec)]
+            elif spec.kind == "scripted":
+                names = list(curriculum.scripted_bots) if spec.bot == "any" else [spec.bot]
+            elif spec.kind == "teacher":
+                names = [f"teacher_{t}" for t in (curriculum.teachers if spec.bot == "any" else [spec.bot])]
+            else:
+                names = ["self-play"]
+            labels.extend(name for name in names if name not in labels)
+    return labels
+
+
+def _set_up_layout(tracker, opponent_labels=()):
     """The group's chart layout in the viewer. alag keeps it per group and replaces
     entries of the same name, so setting it on every start is harmless."""
     for metric, direction in METRIC_GOALS.items():
         tracker.goal(metric, direction)
     for name, metrics in METRIC_OVERLAYS.items():
         tracker.overlay(name, *metrics, normalize=name == "PPO losses")
-    for name, charts in METRIC_VIEWS.items():
+    views = dict(METRIC_VIEWS)
+    if opponent_labels:
+        tracker.overlay(RESULTS_BY_OPPONENT, *(f"vs/{label}" for label in opponent_labels))
+        tracker.overlay(WIN_RATE_BY_OPPONENT, *(f"vs_win_rate/{label}" for label in opponent_labels))
+        progress = list(views["progress"])
+        progress[1:1] = [WIN_RATE_BY_OPPONENT, RESULTS_BY_OPPONENT]
+        views["progress"] = progress
+    for name, charts in views.items():
         tracker.view(name, *charts)
     tracker.pin(*PINNED_CHARTS)
     tracker.hide(*HIDDEN_CHARTS)
 
 
-def _open_tracker(config, state, agent, rounds):
+def _open_tracker(config, state, agent, rounds, opponent_labels=()):
     """The alag run this training line logs to, one step per round.
 
     Resuming from a training state continues the run it names. Otherwise a new run
@@ -460,7 +554,7 @@ def _open_tracker(config, state, agent, rounds):
     )
     if resumed is not None:
         tracker.add_config(run_config)  # a resumed run keeps its first config otherwise
-    _set_up_layout(tracker)
+    _set_up_layout(tracker, opponent_labels)
     return tracker
 
 
@@ -476,7 +570,9 @@ class Trainer:
         self.parallel_games = int(training.get("parallel_games", 1))
         if self.parallel_games < 1:
             raise ValueError(f"{TRAIN_CONFIG_PATH.name}, [training]: parallel_games must be at least 1")
-        self.curriculum = Curriculum.from_config(config, scripted_bots=SCRIPTED_BOTS, action_names=ACTION_IDS)
+        self.curriculum = Curriculum.from_config(
+            config, scripted_bots=SCRIPTED_BOTS, action_names=ACTION_NAMES, teachers=TEACHERS
+        )
         self.stage_maps = _stage_maps(self.curriculum)
 
         CHKPT_DIR.mkdir(parents=True, exist_ok=True)
@@ -496,20 +592,27 @@ class Trainer:
             self.curriculum.load_state_dict(state["curriculum"])
         # Firsts already marked on the charts ("played:<opponent>", "beat:<opponent>").
         self.milestones = set(state.get("milestones", []))
+        # The last OPPONENT_WINDOW results against each opponent, for vs_win_rate/*.
+        self.results_by_opponent = {
+            label: deque(results, maxlen=OPPONENT_WINDOW)
+            for label, results in state.get("results_by_opponent", {}).items()
+        }
 
-        self.learner = StarAgent(
+        ppo = _ppo_settings(config)
+        self.learner = _make_agent(
             train_mode=True,
             name="Hannibal",
             use_critic=True,
             normalize_returns=True,
             compile_model=True,
+            **ppo,
         )
         self._load_or_start_checkpoint(state)
         # Every slot plays with the learner's network; slot 0 is the learner itself.
         self.slots = [Slot(0, self.learner, Bot(Race.Zerg, self.learner, name="Hannibal"))]
         for index in range(1, self.parallel_games):
-            actor = StarAgent(train_mode=True, name="Hannibal", use_critic=True, normalize_returns=True)
-            actor.share_learner(self.learner)
+            actor = _make_agent(train_mode=True, name="Hannibal", use_critic=True, normalize_returns=True, **ppo)
+            actor.share_learner(self.learner)  # pyright: ignore[reportArgumentType]  (same class)
             self.slots.append(Slot(index, actor, Bot(Race.Zerg, actor, name="Hannibal")))
         self.hannibal_name = "Hannibal"
         self.elo_ratings.setdefault(self.hannibal_name, ELO_INITIAL)
@@ -519,7 +622,7 @@ class Trainer:
             f"{self.parallel_games} game(s) at a time"
         )
 
-        self.tracker = _open_tracker(config, state, self.learner, self.rounds)
+        self.tracker = _open_tracker(config, state, self.learner, self.rounds, _opponent_labels(self.curriculum))
         self.tracker.tag(self.curriculum.stage.name)  # the run's tags list the stages it has reached
         self.tracker.event(
             "resumed" if state else "started",
@@ -529,6 +632,7 @@ class Trainer:
             parallel_games=self.parallel_games,
         )
         logger.info(f"Logging to {self.tracker.path}")
+        self.consecutive_failures = 0
         self.games_started = 0
         self.last_snapshot_round = self.round_num
 
@@ -549,7 +653,10 @@ class Trainer:
             current = CHKPT_DIR / f"hannibal_v{self.v}.pt"
             self.learner.save_checkpoint(current)
             checkpoint_paths = [current]
-            logger.info("Starting from scratch")
+            if ARCH_VERSION == 5:
+                logger.info(f"Starting from the imitation weights in {MODEL['init_from']}")
+            else:
+                logger.info("Starting from scratch")
         self.current_checkpoint = current
         # Self-play pool: snapshots still on disk; a fresh run starts with every snapshot.
         self.curriculum.snapshots = [
@@ -616,18 +723,22 @@ class Trainer:
 
     def finish_game(self, slot: Slot, game: Game, result: float | None):
         # Rounds are numbered as games end, so the alag steps keep increasing.
-        self.round_num += 1
-        round_num = self.round_num
         agent = slot.agent
         if result is None:
-            # Drop the unfinished episode so its steps are not joined to the next game's.
-            agent.rollout_buffer.reset()
+            # Drop the unfinished game so its steps are not joined to the next game's;
+            # the finished games before it stay in the buffer.
+            agent.rollout_buffer.drop_unfinished()
             agent_stats = agent.pop_stats()  # PPO updates made before the crash
             if agent_stats:
-                self.tracker.log(agent_stats, step=round_num)
-            self.tracker.event("game crashed", step=round_num, opponent=game.matchup.name, map=game.map_name)
-            self._save_state()
+                self.tracker.log(agent_stats, step=self.round_num)
+            self.tracker.event("game crashed", step=self.round_num, opponent=game.matchup.name, map=game.map_name)
+            self.consecutive_failures += 1
+            if self.consecutive_failures >= 3:
+                raise RuntimeError("Three consecutive game failures; stopping to prevent a retry loop")
             return
+        self.consecutive_failures = 0
+        self.round_num += 1
+        round_num = self.round_num
         stage = self.curriculum.stages[game.stage_index]
         logger.info(f"Round {round_num}/{self.rounds}, slot {slot.index + 1} vs {game.matchup.name}: {result}")
 
@@ -662,10 +773,15 @@ class Trainer:
         if promoted:
             self._report_promotion(stage, round_num)
 
+        label = _opponent_label(game.matchup)
+        recent = self.results_by_opponent.setdefault(label, deque(maxlen=OPPONENT_WINDOW))
+        recent.append(1.0 if result == 1 else 0.0)
+        by_opponent = {f"vs/{label}": result, f"vs_win_rate/{label}": sum(recent) / len(recent)}
+
         metrics = agent.get_performance_metrics()
         scores = evaluate_agent(metrics)
         logger.info(f"Performance: {scores}")
-        self.tracker.log(_round_metrics(
+        self.tracker.log(by_opponent | _round_metrics(
             round_num, metrics, scores, agent.pop_stats(), self.stats, self.elo_ratings[self.hannibal_name],
             self.recent_results, self.recent_selfplay_results, self.curriculum, game.stage_index,
             gamma=agent.gamma,
@@ -742,6 +858,7 @@ class Trainer:
             curriculum=self.curriculum,
             alag_experiment=self.tracker.experiment,
             milestones=self.milestones,
+            results_by_opponent=self.results_by_opponent,
         )
 
 

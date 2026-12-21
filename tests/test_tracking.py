@@ -82,11 +82,17 @@ class FakeTracker:
 
 
 def make_trainer(milestones=()):
-    """A Trainer with only what its event reporting reads: the real curriculum from
-    train.toml and a FakeTracker."""
+    """A Trainer with only what its event reporting reads: the real arch4 curriculum
+    (train_arch4.toml, whose first stage is Passive) and a FakeTracker."""
     trainer = train.Trainer.__new__(train.Trainer)
+    import tomllib
+
+    from hannibal.scaffold import ACTION_IDS
+
+    with (train.TRAIN_CONFIG_PATH.parent / "train_arch4.toml").open("rb") as f:
+        config = tomllib.load(f)
     trainer.curriculum = train.Curriculum.from_config(
-        train._load_config(), scripted_bots=train.SCRIPTED_BOTS, action_names=train.ACTION_IDS
+        config, scripted_bots=train.SCRIPTED_BOTS, action_names=ACTION_IDS
     )
     trainer.tracker = FakeTracker()
     trainer.milestones = set(milestones)
@@ -133,3 +139,21 @@ def test_a_promotion_reports_how_and_what_changes():
     assert details["unlocked_actions"] == sorted(set(passed.locked_actions) - set(curriculum.stage.locked_actions))
     assert details["gamma"] == curriculum.stage.gamma
     assert trainer.tracker.tags == [curriculum.stage.name]
+
+
+def test_every_opponent_of_the_curriculum_gets_a_chart(tmp_path):
+    curriculum = make_trainer().curriculum
+    labels = train._opponent_labels(curriculum)
+    assert labels[:3] == ["Passive", "VeryEasy", "Easy"]       # in stage order
+    assert "self-play" in labels and "CannonRushBot" in labels  # scripted "any" lists every bot
+    assert len(labels) == len(set(labels))
+    tracker = train._open_tracker(
+        {"training": {"rounds": 5}, "logging": {"root": str(tmp_path), "system_metrics": False}},
+        {}, FakeAgent(), 5, labels,
+    )
+    tracker.close()
+    with open(f"{tmp_path}/{tracker.group}/layout.json") as f:
+        layout = json.load(f)
+    text = json.dumps(layout)
+    assert "vs/Passive" in text and "vs_win_rate/self-play" in text
+    assert train.WIN_RATE_BY_OPPONENT in text and train.RESULTS_BY_OPPONENT in text

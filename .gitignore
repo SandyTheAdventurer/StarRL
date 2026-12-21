@@ -7,8 +7,12 @@ training_state*.json
 elo_ratings*.json
 logs/
 
+# Recorded teacher games (pretrain.py)
+data/
+
 # Built by aiarena/build.py; written by tools/reward_probe.py
 hannibal.zip
+aiarena/submissions/
 reward_probe.csv
 
 # Python and editor

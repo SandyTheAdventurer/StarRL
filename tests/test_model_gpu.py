@@ -72,7 +72,8 @@ def test_full_rollout_ppo_update_fits_in_memory():
         f"{seconds:.1f} s, peak {peak_gib:.2f} GiB, clip_frac {stats['ppo/clip_frac']:.3f}"
     )
     assert all(math.isfinite(value) for value in stats.values()), stats
-    assert stats["ppo/loss_scale"] > 0   # AMP is on, so the update reports its loss scale
+    assert agent.use_amp                  # bfloat16 mixed precision, which needs no loss scale
+    assert "ppo/loss_scale" not in stats
     assert peak_gib < 2.0   # the old model ran out of memory at ~3.3 GB
 
 

@@ -1,0 +1,176 @@
+# Training settings for train.py: how long to train, and the curriculum.
+#
+# Hannibal learns from scratch, without imitation pretraining. Instead of copying
+# replays, the curriculum orders its experience: opponents get harder stage by stage,
+# dense reward shaping fades out so that winning becomes the objective, tech unlocks
+# as it goes, and self-play takes over at the end. hannibal/curriculum.py explains
+# the logic.
+#
+# A stage is passed when, over the last `window` games against the stage's gate
+# opponents, the win rate reaches `win_rate` (ties count as non-wins), with at least
+# `min_games` games played in the stage (default: window). Self-play games and
+# opponents marked gate = false (reviews of earlier stages) don't count. A stage
+# without `promote` is the last one. Progress is saved with the training state, so
+# you can stop, edit this file and resume; stages are matched by name.
+#
+# Stage settings:
+#   maps                map names from StarCraftII/maps, or "ladder" for every map
+#                       in the Ladder* folders
+#   time_limit_minutes  game time before the game ends in a tie. The last stages use
+#                       AI Arena's: its arena client calls a tie at 45 minutes
+#   shaping_scale       multiplies the dense shaped reward (at most 4.75 a game, plus
+#                       trades); the result (+10 win, -10 loss, -8 tie) is never scaled
+#   gamma               PPO discount (optional; default 0.999), raised as games get
+#                       longer so the result reaches earlier decisions. At 5.6 steps a
+#                       game second its half-life is 2 minutes at 0.999, 4 at 0.9995,
+#                       7 at 0.9997 (OpenAI Five annealed 0.998 to 0.9997 the same way)
+#   ent_coef            entropy bonus of the action type and action (not the target
+#                       pointer): exploration, never rising from stage to stage. Kept at
+#                       0.015 or less after first_blood
+#   locked_actions      action names (hannibal/scaffold.py, ACTION_IDS) masked out
+#                       in the stage. Locking morph_to_lair keeps out all Lair tech,
+#                       and morph_to_hive all Hive tech
+#
+# Opponents, picked by weight:
+#   { kind = "passive" }                       an idle bot that never builds or fights
+#   { kind = "builtin", difficulty = "Easy" }  the game's AI. difficulty: VeryEasy, Easy,
+#       Medium, MediumHard, Hard, Harder, VeryHard, CheatVision, CheatMoney, CheatInsane.
+#       Optional race (random, terran, zerg, protoss) and build (random, rush,
+#       timing, power, macro, air)
+#   { kind = "scripted", bot = "any" }         a python-sc2 example bot, or one by class
+#       name: Hydralisk, BroodlordBot, ZergRushBot, CannonRushBot, ThreebaseVoidrayBot,
+#       WarpGateBot, CyclonePush, MassReaperBot, BCRushBot, ProxyRaxBot
+#   { kind = "self", pick = "pfsp" }           a past snapshot of Hannibal. "pfsp" favours
+#       snapshots it still loses to; "latest" is the most recent one
+
+[model]
+arch = 4    # the arch4 PPO bot (hannibal/agent.py), trained from scratch
+
+[training]
+rounds = 3000       # games in total, counted across restarts
+save_every = 10     # save a snapshot every N games; snapshots are the self-play opponents
+parallel_games = 3  # games played at a time, all training one network. Each game is an
+                    # SC2 process of about 1 GB; while one game's bot thinks, the others
+                    # simulate. 1 plays them one after another.
+
+[ppo]
+# PPO settings (StarAgent's arguments of the same names).
+lr = 3e-4
+lam = 0.99              # GAE lambda: at 0.95 a result faded within ~2 game seconds
+target_kl = 0.03        # stop a PPO update's epochs early past this KL from the rollout policy
+lr_schedule = "constant"  # or "cosine"/"linear" over lr_total_updates PPO updates (~4 a game)
+precision = "bf16"      # bfloat16 mixed precision on the GPU, or "fp32"
+
+[pfsp]
+weighting = "hard"  # weight per snapshot, p = chance we beat it: "hard" (1 - p)^2,
+                    # "variance" p (1 - p), "even" 1
+pool_size = 30      # how many of the most recent snapshots can be picked
+memory = 20         # p follows roughly the last `memory` games against that snapshot
+
+[logging]
+# Metrics go to an alag run in <root>/<group>/<experiment>/, one step per round; run
+# `alag` to open the viewer. Resuming from the training state continues the same run;
+# a fresh start makes a new one (alag adds -2, -3... to a taken name).
+group = "hannibal"
+# experiment = "arch3"    # default: arch<ARCH_VERSION>
+root = "logs"
+system_metrics = true     # CPU, RAM and GPU use every 10 seconds
+stall_after_minutes = 45  # no round logged for this long marks the run as stalled
+
+[[stages]]
+name = "first_blood"
+# Nothing fights back. The one lesson: build an army and destroy the enemy before the
+# timeout. A small map keeps attacks short, and Lair tech stays locked so random
+# exploration goes into drones, a pool and units.
+maps = ["Simple64"]
+time_limit_minutes = 10
+shaping_scale = 1.0
+gamma = 0.999
+ent_coef = 0.02
+locked_actions = ["morph_to_lair"]
+promote = { win_rate = 0.8, window = 20 }
+opponents = [
+    { kind = "passive" },
+]
+
+[[stages]]
+name = "very_easy"
+# The first opponent that builds and attacks, now on a few real 2-player maps.
+maps = ["Simple64", "CeruleanFallLE", "AutomatonLE", "KairosJunctionLE"]
+time_limit_minutes = 15
+shaping_scale = 1.0
+gamma = 0.999
+ent_coef = 0.015
+locked_actions = ["morph_to_lair"]
+promote = { win_rate = 0.8, window = 20 }
+opponents = [
+    { kind = "builtin", difficulty = "VeryEasy" },
+]
+
+[[stages]]
+name = "easy"
+# Lair tech unlocks (Hive stays locked). VeryEasy games are a review, not a gate.
+maps = [
+    "CeruleanFallLE", "AutomatonLE", "KairosJunctionLE", "CyberForestLE", "KingsCoveLE",
+    "NewRepugnancyLE", "PortAleksanderLE", "YearZeroLE", "BlueshiftLE", "ParaSiteLE",
+]
+time_limit_minutes = 20
+shaping_scale = 0.75
+gamma = 0.9995
+ent_coef = 0.012
+locked_actions = ["morph_to_hive"]
+promote = { win_rate = 0.75, window = 20 }
+# VeryEasy raised from 0.15, so each rollout keeps some games it can win.
+opponents = [
+    { kind = "builtin", difficulty = "Easy", weight = 0.6 },
+    { kind = "builtin", difficulty = "VeryEasy", weight = 0.4, gate = false },
+]
+
+[[stages]]
+name = "medium"
+# Everything unlocked, every ladder map.
+maps = ["ladder"]
+time_limit_minutes = 25
+shaping_scale = 0.5
+gamma = 0.9995
+ent_coef = 0.01
+promote = { win_rate = 0.7, window = 30 }
+opponents = [
+    { kind = "builtin", difficulty = "Medium", weight = 0.5 },
+    { kind = "builtin", difficulty = "MediumHard", weight = 0.35 },
+    { kind = "builtin", difficulty = "Easy", weight = 0.15, gate = false },
+]
+
+[[stages]]
+name = "hard"
+# Cheese bots (12 pool, proxy barracks, cannon rush, ...) teach defending; self-play
+# starts with snapshots from the stages above.
+maps = ["ladder"]
+time_limit_minutes = 45
+shaping_scale = 0.25
+gamma = 0.9997
+ent_coef = 0.0075
+promote = { win_rate = 0.6, window = 40 }
+opponents = [
+    { kind = "builtin", difficulty = "Hard", weight = 0.4 },
+    { kind = "scripted", bot = "any", weight = 0.3 },
+    { kind = "self", pick = "pfsp", weight = 0.2 },
+    { kind = "builtin", difficulty = "MediumHard", weight = 0.1, gate = false },
+]
+
+[[stages]]
+name = "league"
+# Last stage, no promotion. Self-play leads; fixed opponents keep it from forgetting
+# how to beat the built-in AI and cheese while it chases its own snapshots.
+maps = ["ladder"]
+time_limit_minutes = 45
+shaping_scale = 0.1
+gamma = 0.9997
+ent_coef = 0.005
+opponents = [
+    { kind = "self", pick = "pfsp", weight = 0.35 },
+    { kind = "self", pick = "latest", weight = 0.15 },
+    { kind = "builtin", difficulty = "Harder", weight = 0.15 },
+    { kind = "builtin", difficulty = "VeryHard", weight = 0.15 },
+    { kind = "scripted", bot = "any", weight = 0.2 },
+]

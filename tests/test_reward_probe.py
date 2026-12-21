@@ -3,6 +3,8 @@ No game and no GPU."""
 
 import math
 
+import pytest
+
 from hannibal.scaffold import Scaffold
 from tools.reward_probe import (
     OFFLINE_SCENARIOS,
@@ -17,8 +19,13 @@ def test_offline_scenarios_use_scaffolds_reward():
     assert all(math.isfinite(reward) and -3.0 < reward < 3.0 for reward in rewards.values())
     assert rewards["nothing changes"] == 0.0
     assert rewards["drone ordered"] > 0 > rewards["4 drones lost"]
-    assert rewards["10 supply lost for 1000"] > 0 > rewards["10 supply lost for 500"] > rewards["10 supply lost for 200"]
-    assert rewards["last hatchery destroyed"] == min(rewards.values())
+    assert rewards["4 enemy workers killed"] > 0
+    assert rewards["army worth 1000 lost for 2000"] > 0 > rewards["army worth 1000 lost for 400"]
+    assert rewards["army worth 1000 lost for 1000"] == pytest.approx(0.0, abs=1e-9)   # an even trade
+    assert rewards["1000 resources banked"] < 0 and rewards["supply blocked"] < 0 and rewards["4 drones go idle"] < 0
+    # Losing the last base is the worst step short of a lopsided fight.
+    fights = {name for name in rewards if name.startswith("army worth")}
+    assert rewards["last hatchery destroyed"] == min(r for name, r in rewards.items() if name not in fights)
 
 
 def test_every_reward_weight_has_a_scenario():
