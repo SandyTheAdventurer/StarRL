@@ -1,0 +1,22 @@
+# Teach the model to follow a goal given as its style input (tools/goals.py).
+start = "checkpoints/arch5_late/best.pt"
+out = "checkpoints/arch5_goals2"
+games = ["data/demos", "data/demos_late"]
+rollouts = "~/.cache/starrl_diag/rollout_*.pkl"   # the model's own play: without a goal it must not change
+minutes = 9.0              # only this much of each game is used
+updates = 1500
+batch_size = 4
+seq_len = 32
+burn_in = 16
+early_fraction = 0.55      # windows from before the plan shows
+key_fraction = 0.20        # and leading up to an order that belongs to a plan
+key_weight = 3.0
+hold = 1.0
+contrast = 0.5             # weight of the orders that a wrong goal rules out
+lr = 1e-4
+goal_lr = 3e-3             # for the style vectors, the only new weights
+pool_games = 9
+swap_every = 6
+validate_every = 250
+switch_seconds = 100000    # hold the goal-free policy over whole recordings
+seed = 9

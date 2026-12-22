@@ -1,0 +1,9 @@
+# Does the model follow its goals? (python3 -m tools.matched tools/goals_check.toml)
+new = "checkpoints/arch5_goals2/latest.pt"
+goals = ["none", "flood", "roach", "macro"]
+out = "reports/goals2_check.jsonl"
+processes = 4
+pairs = 6                  # games a goal, in the same matchups
+time_limit_minutes = 8.5   # every goal is met or missed by then
+seed = 61
+difficulties = ["Medium", "MediumHard"]

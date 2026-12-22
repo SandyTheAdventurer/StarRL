@@ -1,0 +1,32 @@
+# Speedling Flood games that last past its switch to a bigger economy at 5:40.
+# Run with: SC2PATH=$PWD/StarCraftII python3 -m tools.record_late
+[record]
+teachers = ["speedling_flood"]
+games = 20
+parallel_games = 2
+time_limit_minutes = 30
+maps = ["ladder"]
+seed = 22
+strict = false
+
+# Strong opponents: the teacher beats weaker ones before the switch.
+[[record.opponents]]
+difficulty = "VeryHard"
+weight = 0.2
+
+[[record.opponents]]
+difficulty = "CheatVision"
+weight = 0.3
+
+[[record.opponents]]
+difficulty = "CheatMoney"
+weight = 0.3
+
+[[record.opponents]]
+difficulty = "CheatInsane"
+weight = 0.2
+
+[data]
+dir = "data/demos_late"
+ring_gb = 1.0
+held_out_per_teacher = 2

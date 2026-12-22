@@ -1,0 +1,11 @@
+# Matched games between two models (tools/matched.py): same opponent, race, build and map.
+old = "checkpoints/arch5_speedling3/hannibal_final.pt"
+new = "checkpoints/arch5_late2/best.pt"
+out = "reports/late_game2_matched.jsonl"
+arms = ["new"]             # the other models played these matchups in late_game_matched.jsonl
+processes = 4              # one game each; about 2.1 GB of RAM a game
+pairs = 40
+time_limit_minutes = 30
+seed = 31
+# Pairs are dealt these difficulties in turn.
+difficulties = ["MediumHard", "Medium", "MediumHard", "Hard"]

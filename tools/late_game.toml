@@ -1,0 +1,36 @@
+# Teach the RL model the teachers' late game (tools/late_game.py).
+start = "checkpoints/arch5_late/best.pt"
+reference = "checkpoints/arch5_speedling3/hannibal_final.pt"   # early play stays close to this one
+out = "checkpoints/arch5_late2"
+# After switch_seconds, speedling_flood plays exactly as macro_hlb does.
+games = ["data/demos/speedling_flood", "data/demos_late/speedling_flood", "data/demos/macro_hlb"]
+only_wins = true
+# The RL model's own recorded play: before the switch it must keep playing as it does now.
+rollouts = "~/.cache/starrl_diag/rollout_*.pkl"
+switch_seconds = 340
+
+updates = 1500
+batch_size = 4             # late windows an update, and as many early ones
+seq_len = 32
+burn_in = 16
+transition_fraction = 0.35 # of the late windows, from the first two minutes after the switch
+# Windows leading up to the first order of these, wherever it came after tech_from_seconds.
+tech = ["UPGRADETOLAIR_LAIR", "ZERGBUILD_HYDRALISKDEN", "ZERGBUILD_BANELINGNEST", "RESEARCH_GROOVEDSPINES"]
+tech_from_seconds = 200
+tech_fraction = 0.35
+tech_weight = 4.0
+hold = 1.0                 # weight of the early KL to the starting model
+lr = 5e-5
+pool_games = 6             # late games held in RAM, about 200 MB each
+swap_every = 8
+# Late games kept for validation, never trained on, the same in every round of training.
+held_out = [
+    "data/demos/speedling_flood/20261220-011355-852694.npz",
+    "data/demos/macro_hlb/20261220-002225-887454.npz",
+    "data/demos/macro_hlb/20261220-015839-823225.npz",
+    "data/demos/speedling_flood/20261220-004231-243124.npz",
+    "data/demos/macro_hlb/20261220-023118-696306.npz",
+    "data/demos_late/speedling_flood/20261222-130219-146000.npz",
+]
+validate_every = 250
+seed = 5

@@ -78,6 +78,7 @@ class NetConfig:
     d_context: int = 256        # the decoder's GRU
     d_map: int = 32             # per-cell map features the cell logits read
     n_styles: int = 8           # 0 = no style; teachers from 1
+    goal_core: bool = False     # add a vector for the style to the core too (tools/goals.py)
 
 
 class MapEncoder(nn.Module):
@@ -200,6 +201,9 @@ class CommandNet(nn.Module):
         self.scalars = nn.Sequential(nn.Linear(N_SCALARS + 16, cfg.d_scalar), nn.SiLU())
         self.lstm = nn.LSTM(2 * cfg.d_vector + cfg.d_scalar, cfg.d_core, batch_first=True)
         self.value_head = MLP(cfg.d_core, 256, 1, 2)
+        if cfg.goal_core:
+            self.goal_core = nn.Embedding(cfg.n_styles, cfg.d_core)
+            nn.init.zeros_(self.goal_core.weight)
 
         # The decoder.
         self.ability_embed = nn.Embedding(N_ABILITIES, d)
@@ -239,6 +243,8 @@ class CommandNet(nn.Module):
         sc = self.scalars(torch.cat([scalars, style_vec], -1))
         x = torch.cat([pooled.view(B, T, -1), vec.view(B, T, -1), sc], -1)
         core, new_state = self.lstm(x, state)
+        if self.cfg.goal_core:
+            core = core + self.goal_core(style).unsqueeze(1)
         core = core.flatten(0, 1)
         value = self.value_head(core).squeeze(-1)
         return Encoded(core, tokens, valid, map_features, value), new_state
