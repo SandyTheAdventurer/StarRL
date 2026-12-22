@@ -23,8 +23,9 @@ from __future__ import annotations
 
 import math
 import random
+import threading
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -82,6 +83,8 @@ _STEP_KEYS = ("spatial", "scalars", "entities", "available", "ability", "units",
 class _Shared:
     """What the agents sharing one network count together (see share_learner)."""
     ppo_updates_total: int = 0
+    # Held while the weights change or are saved: an update can run in a thread (actors.py).
+    lock: Any = field(default_factory=threading.Lock)
 
 
 class Rollout:
@@ -276,7 +279,8 @@ class CommandAgent(Student):
             ck["optimizer"] = self.optimizer.state_dict()
         if self.scheduler is not None:
             ck["scheduler"] = self.scheduler.state_dict()
-        torch.save(ck, path)
+        with self._shared.lock:
+            torch.save(ck, path)
 
     def load_checkpoint(self, path: str | Path, load_optimizer: bool = True, load_scheduler: bool = True) -> None:
         """An RL snapshot (save_checkpoint) or an imitation checkpoint."""
@@ -490,7 +494,10 @@ class CommandAgent(Student):
         evaluation = policy_eval(self.net, enc, flat, self.ref_net, ref_enc) if with_policy else None
         return enc, evaluation
 
-    def ppo_update(self, bootstrap: float) -> dict[str, float]:
+    def ppo_update(self, bootstrap: float, segments: list[tuple[int, float]] | None = None) -> dict[str, float]:
+        """Train on the rollout buffer. bootstrap is the value after its last step. If the
+        buffer holds separate stretches of play one after another (hannibal/actors.py),
+        segments gives each one's length and bootstrap instead."""
         buf = self.rollout_buffer
         T = len(buf)
         if T == 0 or self.optimizer is None:
@@ -498,10 +505,18 @@ class CommandAgent(Student):
         rewards = np.array(buf.rewards, dtype=np.float64)
         values = np.array(buf.values, dtype=np.float64)
         dones = np.array(buf.dones, dtype=np.float64)
-        bootstrap = 0.0 if dones[-1] > 0.5 else bootstrap
-        advantages, returns = gae(rewards, values, dones, bootstrap, self.gamma, self.lam)
+        segments = segments or [(T, bootstrap)]
+        if sum(n for n, _ in segments) != T:
+            raise ValueError("The segments don't add up to the rollout")
+        parts, chunks, at = [], [], 0
+        for n_steps, after in segments:
+            s = slice(at, at + n_steps)
+            after = 0.0 if dones[s][-1] > 0.5 else after
+            parts.append(gae(rewards[s], values[s], dones[s], after, self.gamma, self.lam))
+            chunks += [(at + a, at + b) for a, b in sequence_chunks(n_steps, self.seq_len, dones[s])]
+            at += n_steps
+        advantages, returns = (np.concatenate(x) for x in zip(*parts))
         adv_norm = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
-        chunks = sequence_chunks(T, self.seq_len, dones)
         index = {s: i for i, (s, _) in enumerate(chunks)}
         n = self.chunks_per_minibatch
         warmup = self._shared.ppo_updates_total < self.critic_warmup_updates
@@ -577,7 +592,8 @@ class CommandAgent(Student):
                             self.optimizer.zero_grad(set_to_none=True)
                             break
                     grad_norms.append(float(torch.nn.utils.clip_grad_norm_(self.net.parameters(), self.max_grad_norm, error_if_nonfinite=True)))
-                    self.optimizer.step()
+                    with self._shared.lock:
+                        self.optimizer.step()
                     for key, mean in part.items():
                         sums[key] += mean
                     for idx, predicted in preds:

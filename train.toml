@@ -50,7 +50,9 @@ init_from = "checkpoints/arch5/run4/speedling_specialist/imitation_latest.pt"   
 [training]
 rounds = 3000       # games in total, counted across restarts
 save_every = 20     # save a snapshot every N games; snapshots are the self-play opponents
-parallel_games = 2  # games played at a time, all training one network (an SC2 process
+actor_processes = true    # each game in a process of its own (hannibal/actors.py); needs about 2.6 GB of
+                          # RAM per game with its SC2, and rollout_size then counts all games together
+parallel_games = 3  # games played at a time, all training one network (an SC2 process
                     # takes about 1.5 GB)
 
 [ppo]

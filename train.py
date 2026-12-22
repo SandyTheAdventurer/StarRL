@@ -155,7 +155,7 @@ def signal_handler(signum, frame):
     global should_stop
     if should_stop:
         logger.warning("Second Ctrl+C: ending the games now")
-        kill_all_games()
+        kill_all_games()            # games in processes of their own end when this one does
         raise KeyboardInterrupt
     logger.warning("Received Ctrl+C, finishing the games in progress then stopping (Ctrl+C again to quit now)...")
     should_stop = True
@@ -338,7 +338,7 @@ class Slot:
 
     index: int
     agent: Any
-    bot: Bot
+    bot: Bot | None = None      # None if the game runs in a process of its own
     scipio: Bot | None = None
 
 
@@ -608,12 +608,17 @@ class Trainer:
             **ppo,
         )
         self._load_or_start_checkpoint(state)
-        # Every slot plays with the learner's network; slot 0 is the learner itself.
-        self.slots = [Slot(0, self.learner, Bot(Race.Zerg, self.learner, name="Hannibal"))]
-        for index in range(1, self.parallel_games):
-            actor = _make_agent(train_mode=True, name="Hannibal", use_critic=True, normalize_returns=True, **ppo)
-            actor.share_learner(self.learner)  # pyright: ignore[reportArgumentType]  (same class)
-            self.slots.append(Slot(index, actor, Bot(Race.Zerg, actor, name="Hannibal")))
+        self.collector: Any = None
+        if training.get("actor_processes", False):
+            self._start_actor_processes(ppo)
+            self.slots = [Slot(i, agent) for i, agent in enumerate(self.collector.agents)]
+        else:
+            # Every slot plays with the learner's network; slot 0 is the learner itself.
+            self.slots = [Slot(0, self.learner, Bot(Race.Zerg, self.learner, name="Hannibal"))]
+            for index in range(1, self.parallel_games):
+                actor = _make_agent(train_mode=True, name="Hannibal", use_critic=True, normalize_returns=True, **ppo)
+                actor.share_learner(self.learner)  # pyright: ignore[reportArgumentType]  (same class)
+                self.slots.append(Slot(index, actor, Bot(Race.Zerg, actor, name="Hannibal")))
         self.hannibal_name = "Hannibal"
         self.elo_ratings.setdefault(self.hannibal_name, ELO_INITIAL)
         logger.info(
@@ -666,8 +671,25 @@ class Trainer:
             for path in checkpoint_paths:
                 self.curriculum.add_snapshot(path.name)
 
+    def _start_actor_processes(self, ppo):
+        """[training] actor_processes: each game in a process of its own (hannibal/actors.py)."""
+        if ARCH_VERSION != 5:
+            raise ValueError(f"{TRAIN_CONFIG_PATH.name}, [training]: actor_processes needs arch 5")
+        from hannibal.actors import Collector, RemoteAgent
+        kwargs = dict(ppo, name="Hannibal", init_from=MODEL["init_from"])
+        agents = []
+        self.collector = Collector(self.learner, agents)
+        for _ in range(self.parallel_games):
+            agents.append(RemoteAgent(self.learner, kwargs, _make_opponent, _play_game, self.collector.add))
+
     async def run(self):
+        if self.collector:
+            for agent in self.collector.agents:
+                agent.start_reading()
+            self.collector.broadcast()
         await asyncio.gather(*(self._play_games(slot) for slot in self.slots))
+        if self.collector:
+            await self.collector.close()
         if self.round_num >= self.rounds:
             self.tracker.event("finished", step=self.round_num, stage=self.curriculum.stage.name,
                                elo=round(self.elo_ratings[self.hannibal_name], 1))
@@ -691,9 +713,13 @@ class Trainer:
         while not should_stop and self.round_num + self.games_started < self.rounds:
             self.games_started += 1
             game = self.start_game(slot)
-            players = [slot.bot, _make_opponent(game.matchup, slot)]
-            stage = self.curriculum.stages[game.stage_index]
-            result = await _play_game(game.map_name, players, stage.time_limit_minutes * 60)
+            time_limit = self.curriculum.stages[game.stage_index].time_limit_minutes * 60
+            if self.collector:
+                result = await slot.agent.play(game.matchup, game.map_name, time_limit)
+            else:
+                assert slot.bot is not None
+                players = [slot.bot, _make_opponent(game.matchup, slot)]
+                result = await _play_game(game.map_name, players, time_limit)
             self.games_started -= 1
             self.finish_game(slot, game, result)
 
