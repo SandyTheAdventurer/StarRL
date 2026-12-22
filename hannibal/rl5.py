@@ -24,7 +24,7 @@ from __future__ import annotations
 import math
 import random
 import threading
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -33,36 +33,14 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from loguru import logger
-from sc2.data import Result
 
-from hannibal.actions import (
-    ABILITIES,
-    END_STEP,
-    MAX_COMMANDS,
-    N_ABILITIES,
-    EncodedCommand,
-    InvalidCommand,
-    MapGrid,
-    generic_index_map,
-    pack_commands,
-)
-from hannibal.command_net import CommandNet, Encoded, NetConfig, policy_eval, sample_step
-from hannibal.execution import execute
-from hannibal.observation import N_OWN_TOKENS, observe
-from hannibal.student import Student
-from hannibal.teachers.base import GAME_STEP
+from hannibal.actions import END_STEP, MAX_COMMANDS, N_ABILITIES, EncodedCommand
+from hannibal.command_net import CommandNet, NetConfig, policy_eval, sample_step
+from hannibal.observation import N_OWN_TOKENS, Observation
+from hannibal.playing import ACTION_NAMES as ACTION_NAMES
+from hannibal.playing import Decision, Player
 
 ARCH_VERSION = 5
-
-# Ability names for a stage's locked_actions: the AbilityId names of the command table.
-ACTION_NAMES: dict[str, int] = {spec.ability.name: i for i, spec in enumerate(ABILITIES) if spec.ability}
-
-_ABILITY_NAMES = [spec.ability.name if spec.ability else "END_STEP" for spec in ABILITIES]
-
-# The result's reward, as in arch4: added to the last step, never scaled.
-WIN_REWARD = 10.0
-LOSS_REWARD = -10.0
-TIE_REWARD = -8.0
 
 # An update ends at the first minibatch whose KL from the policy that played passes this
 # many times target_kl. One minibatch's estimate is noisy, so it gets some room.
@@ -75,9 +53,6 @@ MICRO_CHUNKS = 4
 # PPO statistics that are totals or settings: a round reports their latest value.
 LATEST_VALUE_STATS = frozenset({"ppo/updates_total", "ppo/learning_rate", "ppo/kl_coef"})
 
-_STEP_KEYS = ("spatial", "scalars", "entities", "available", "ability", "units", "target_kind",
-              "target_token", "cell", "sub", "queued", "style", "h", "c")
-
 
 @dataclass
 class _Shared:
@@ -85,37 +60,6 @@ class _Shared:
     ppo_updates_total: int = 0
     # Held while the weights change or are saved: an update can run in a thread (actors.py).
     lock: Any = field(default_factory=threading.Lock)
-
-
-class Rollout:
-    """The steps played since the last PPO update, compact, on the CPU. A finished game
-    stays and the next game's steps follow it; dones mark where games end."""
-
-    def __init__(self):
-        self.reset()
-
-    def reset(self) -> None:
-        self.steps: list[dict[str, np.ndarray]] = []
-        self.rewards: list[float] = []
-        self.dones: list[float] = []
-        self.values: list[float] = []
-
-    def __len__(self) -> int:
-        return len(self.steps)
-
-    def add(self, step: dict[str, np.ndarray], value: float) -> None:
-        self.steps.append(step)
-        self.rewards.append(0.0)       # settled by the next observation, or by on_end
-        self.dones.append(0.0)
-        self.values.append(value)
-
-    def drop_unfinished(self) -> None:
-        """Drop the steps after the last finished game (a game that crashed), so they are
-        never joined to the next game's."""
-        done_at = [i for i, d in enumerate(self.dones) if d > 0.5]
-        keep = done_at[-1] + 1 if done_at else 0
-        for values in (self.steps, self.rewards, self.dones, self.values):
-            del values[keep:]
 
 
 def gae(rewards: np.ndarray, values: np.ndarray, dones: np.ndarray, bootstrap: float,
@@ -140,16 +84,12 @@ def sequence_chunks(T: int, seq_len: int, dones: np.ndarray) -> list[tuple[int, 
     return [(s, starts[i + 1] if i + 1 < len(starts) else T) for i, s in enumerate(starts)]
 
 
-def _subset(enc: Encoded, idx: torch.Tensor) -> Encoded:
-    return Encoded(enc.core[idx], enc.tokens[idx], enc.token_valid[idx], enc.map_features[idx], enc.value[idx])
-
-
 def _explained_variance(pred: np.ndarray, target: np.ndarray) -> float:
     var = float(np.var(target))
     return 0.0 if var < 1e-8 else float(1.0 - np.var(target - pred) / var)
 
 
-class CommandAgent(Student):
+class CommandAgent(Player):
     def __init__(self, train_mode: bool = True, name: str = "Hannibal", init_from: str | Path | None = None,
                  lr: float = 1e-4, lam: float = 0.95, target_kl: float | None = 0.05, clip_range: float = 0.2,
                  max_grad_norm: float = 1.0, ppo_epochs: int = 2, vf_coef: float = 0.5,
@@ -171,36 +111,29 @@ class CommandAgent(Student):
         net.load_state_dict(ck["net"])
         net.eval()
         seed = seed if seed is not None else random.randrange(2**31)
-        super().__init__(net, style=0, greedy=False, seed=seed)
+        super().__init__(train_mode=train_mode, seed=seed, free_style_fraction=free_style_fraction,
+                         rollout_size=rollout_size, gamma=gamma)
         self.name = name
-        self.net_cfg = net_cfg
-        self.teachers: list[str] = list(ck.get("teachers", []))
+        self.net, self.device = net, dev
+        self.greedy = False
+        self.generator = torch.Generator(device=dev).manual_seed(seed)
+        self._state: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.net_cfg, self.d_core = net_cfg, net_cfg.d_core
+        self.teachers = list(ck.get("teachers", []))
         self.init_from = str(init_from)
-        self.train_mode = bool(train_mode)
         self.use_amp = precision == "bf16" and dev.type == "cuda"
 
         self.lam, self.target_kl, self.clip_range = lam, target_kl, clip_range
         self.max_grad_norm, self.ppo_epochs, self.vf_coef = max_grad_norm, ppo_epochs, vf_coef
-        self.rollout_size, self.seq_len = rollout_size, seq_len
+        self.seq_len = seq_len
         self.chunks_per_minibatch = max(1, minibatch_size // seq_len)
         self.minibatch_size = minibatch_size
         self.kl_coef_start, self.kl_coef_end, self.kl_decay_updates = kl_coef_start, kl_coef_end, kl_decay_updates
         self.critic_warmup_updates = critic_warmup_updates
-        if not 0.0 <= free_style_fraction <= 1.0:
-            raise ValueError("free_style_fraction must be in [0, 1]")
-        self.free_style_fraction = free_style_fraction
-        self.gamma = gamma
-        self._gamma_base = gamma
-        self.ent_coef = 0.001
-        self.shaping_scale = 1.0
-        self._locked = np.zeros(0, dtype=np.int64)
         self._base_lr = lr
         self.lr_schedule, self.lr_total_updates = lr_schedule, lr_total_updates
 
-        self.rollout_buffer = Rollout()
         self._update_stats: list[dict[str, float]] = []
-        self._episode_stats: dict[str, float] = {}
-        self.round_number = 0
         self.ref_net: CommandNet | None = None
         self.optimizer: torch.optim.Optimizer | None = None
         self.scheduler: Any = None
@@ -221,8 +154,6 @@ class CommandAgent(Student):
                     self.optimizer, T_max=lr_total_updates, eta_min=lr / 10)
             elif lr_schedule not in (None, "constant"):
                 raise ValueError(f"lr_schedule must be constant, cosine or linear, not {lr_schedule!r}")
-        self._pending_update = False
-        self._reset_game()
 
     # ----- the interface train.py uses -------------------------------------------
 
@@ -235,22 +166,9 @@ class CommandAgent(Student):
         for attr in ("net", "ref_net", "optimizer", "scheduler", "_shared", "net_cfg", "teachers", "device"):
             setattr(self, attr, getattr(learner, attr))
 
-    def set_round_number(self, round_num: int) -> None:
-        self.round_number = round_num
-
-    def apply_curriculum(self, *, shaping_scale: float, ent_coef: float, locked_actions=(),
-                         gamma: float | None = None) -> None:
-        unknown = sorted(set(locked_actions) - set(ACTION_NAMES))
-        if unknown:
-            raise ValueError(f"Unknown ability names in locked_actions: {unknown}")
-        self.shaping_scale = float(shaping_scale)
-        self.ent_coef = float(ent_coef)
-        self.gamma = float(gamma) if gamma is not None else self._gamma_base
-        self._locked = np.array(sorted(ACTION_NAMES[n] for n in set(locked_actions)), dtype=np.int64)
-
     def pop_stats(self) -> dict[str, float]:
         updates, self._update_stats = self._update_stats, []
-        stats, self._episode_stats = self._episode_stats, {}
+        stats = super().pop_stats()
         for key in dict.fromkeys(k for u in updates for k in u):
             values = [u[key] for u in updates if key in u]
             stats[key] = values[-1] if key in LATEST_VALUE_STATS else sum(values) / len(values)
@@ -300,53 +218,26 @@ class CommandAgent(Student):
     # ----- playing ---------------------------------------------------------------
 
     def _reset_game(self) -> None:
+        super()._reset_game()
         self._state = None
-        self._last_step = False
-        self._reward_sum = 0.0
-        self._steps = 0
-        self.stats = Counter()
-        self._orders: Counter[str] = Counter()
 
-    def pick_style(self) -> int:
-        """A game's style: 0 ("no teacher") in free_style_fraction of the games, so RL
-        improves one policy of its own and not only the teachers' niches; a random
-        teacher's otherwise."""
-        if not self.teachers or self.rng.random() < self.free_style_fraction:
-            return 0
-        return self.rng.randint(1, len(self.teachers))
+    def set_style(self, style: int) -> None:
+        super().set_style(style)
+        self.style = torch.tensor([style], device=self.device)
 
-    async def on_start(self) -> None:
-        self.client.game_step = GAME_STEP
-        self.grid = MapGrid.from_game_info(self.game_info)
-        self._index_map = generic_index_map(self.game_data)
-        self.reset_cumulative_stats()
-        self._reset_game()
-        self.style = torch.tensor([self.pick_style()], device=self.device)
-        # The buffer carries over from the last game; if it filled then, update now.
-        self._pending_update = self.train_mode and len(self.rollout_buffer) >= self.rollout_size
-
-    async def on_step(self, iteration: int) -> None:
-        assert self.grid is not None
-        observation, context = await observe(self, self.grid, self._index_map)
-        self.context = context
-        reward = self.shaping_scale * self._compute_step_reward()
-        if self._last_step:
-            self._reward_sum += reward
-            if self.train_mode and len(self.rollout_buffer):
-                self.rollout_buffer.rewards[-1] += reward
-
+    def decide(self, observation: Observation, available: np.ndarray, packed: dict[str, np.ndarray] | None) -> Decision:
         dev = self.device
-        state_in = self._state
-        available_np = context.availability_bits()
-        if self._locked.size:
-            available_np[:, self._locked] = False
+        state = self._state
 
         def tensor(a: np.ndarray) -> torch.Tensor:
             return torch.from_numpy(a).to(dev).float().unsqueeze(0).unsqueeze(0)
 
+        def read():
+            return self.net.encode(tensor(observation.spatial), tensor(observation.scalars),
+                                   tensor(observation.entities), self.style, state)
+
         with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16, enabled=self.use_amp):
-            enc, self._state = self.net.encode(tensor(observation.spatial), tensor(observation.scalars),
-                                               tensor(observation.entities), self.style, state_in)
+            enc, self._state = read()
             value = float(enc.value[0].float())
         if self._pending_update:
             # This observation's value bootstraps the rollout, whose last step it follows.
@@ -354,84 +245,19 @@ class CommandAgent(Student):
             self._pending_update = False
             # Sampling must use a consistent encoder, critic and decoder.
             with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16, enabled=self.use_amp):
-                enc, self._state = self.net.encode(tensor(observation.spatial), tensor(observation.scalars),
-                                                   tensor(observation.entities), self.style, state_in)
+                enc, self._state = read()
                 value = float(enc.value[0].float())
+        info: dict[str, float] = {}
         with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16, enabled=self.use_amp):
-            available = torch.from_numpy(available_np).to(dev)
-            info: dict[str, float] = {}
-            sampled = sample_step(self.net, enc, available, greedy=self.greedy, generator=self.generator, info=info)
+            sampled = sample_step(self.net, enc, torch.from_numpy(available).to(dev), greedy=self.greedy,
+                                  generator=self.generator, info=info)
+        h, c = (None, None) if state is None else (x[0, 0].float().cpu().numpy().astype(np.float16) for x in state)
+        return Decision([EncodedCommand(s.ability, s.units, s.target_kind, s.target_token, s.cell, s.sub, s.queued)
+                         for s in sampled], info["end_log_prob"] + sum(s.log_prob for s in sampled), value, h, c)
 
-        encoded: list[EncodedCommand] = []
-        for s in sampled:
-            command_code = EncodedCommand(s.ability, s.units, s.target_kind, s.target_token, s.cell, s.sub, s.queued)
-            encoded.append(command_code)
-            self._orders[_ABILITY_NAMES[s.ability]] += 1
-            try:
-                command = context.decode(command_code)
-                context.encode(command)
-            except (InvalidCommand, IndexError, ValueError):
-                self.stats["invalid"] += 1
-                continue
-            if await execute(self, self.grid, command):
-                self.stats["executed"] += 1
-            else:
-                self.stats["not_executed"] += 1
-        self.stats["commands"] += len(sampled)
-        self._steps += 1
-        self._last_step = True
-
-        if self.train_mode:
-            packed = pack_commands(encoded, N_OWN_TOKENS)
-            if state_in is None:
-                h = c = np.zeros(self.net_cfg.d_core, dtype=np.float16)
-            else:
-                h = state_in[0][0, 0].float().cpu().numpy().astype(np.float16)
-                c = state_in[1][0, 0].float().cpu().numpy().astype(np.float16)
-            self.rollout_buffer.add({
-                "spatial": np.round(np.clip(observation.spatial, 0.0, 1.0) * 255).astype(np.uint8),
-                "scalars": observation.scalars.astype(np.float16),
-                "entities": observation.entities.astype(np.float16),
-                "available": np.packbits(available_np, axis=-1),
-                "ability": packed["ability"],
-                "units": np.packbits(packed["units"], axis=-1),
-                "target_kind": packed["target_kind"],
-                "target_token": packed["target_token"],
-                "cell": packed["cell"],
-                "sub": packed["sub"],
-                "queued": packed["queued"],
-                "log_prob": np.array(info["end_log_prob"] + sum(s.log_prob for s in sampled), dtype=np.float32),
-                "style": np.array(int(self.style[0]), dtype=np.int64),
-                "h": h, "c": c,
-            }, value)
-            if len(self.rollout_buffer) >= self.rollout_size:
-                self._pending_update = True
-
-    async def on_end(self, game_result: Result) -> None:
-        final = {Result.Victory: WIN_REWARD, Result.Defeat: LOSS_REWARD}.get(game_result, TIE_REWARD)
-        if self.train_mode and self._last_step and len(self.rollout_buffer):
-            self.rollout_buffer.rewards[-1] += final
-            self.rollout_buffer.dones[-1] = 1.0
-        metrics = self._prev_metrics or {}
-        steps = max(1, self._steps)
-        commands = self.stats["commands"]
-        self._episode_stats = {
-            "env/final_reward": float(final),
-            "env/final_potential": self.final_potential(),
-            "env/trade_balance": metrics.get("value_killed", 0.0) - metrics.get("value_lost", 0.0),
-            "env/friendly_fire": metrics.get("friendly_fire", 0.0),
-            "env/episode_avg_reward": (self._reward_sum + final) / steps,
-            "env/result": float(game_result == Result.Victory),
-            "env/episode_length": float(steps),
-            "env/style": float(self.style[0]),
-            "env/commands_per_step": commands / steps,
-            "env/invalid_rate": self.stats["invalid"] / max(1, commands),
-            "env/not_executed_rate": self.stats["not_executed"] / max(1, commands),
-        }
+    async def on_end(self, game_result) -> None:
+        await super().on_end(game_result)
         self._state = None
-        logger.info(f"{self.name} game over: {game_result.name} at {self.time / 60:.1f} min, "
-                    f"style {int(self.style[0])}, {dict(self.stats)}, "
-                    f"friendly fire {metrics.get('friendly_fire', 0.0):.0f}, orders {dict(self._orders.most_common(12))}")
 
     # ----- PPO -------------------------------------------------------------------
 
@@ -444,20 +270,20 @@ class CommandAgent(Student):
                                                               tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
         """Chunks padded to (B, L): the step arrays on the device, the style, the LSTM
         state at each chunk's start, and the flat indices of the real (unpadded) rows."""
-        steps = self.rollout_buffer.steps
+        parts = [self.rollout_buffer.window(s, e) for s, e in chunks]
         L = max(e - s for s, e in chunks)
         B = len(chunks)
         out: dict[str, np.ndarray] = {}
         for key in ("spatial", "scalars", "entities", "available", "ability", "units", "target_kind",
                     "target_token", "cell", "sub", "queued"):
-            first = steps[chunks[0][0]][key]
-            arr = np.zeros((B, L, *first.shape), dtype=first.dtype)
+            first = parts[0][key]
+            arr = np.zeros((B, L, *first.shape[1:]), dtype=first.dtype)
             if key == "ability":
                 arr[:] = END_STEP
             elif key in ("target_token", "cell", "sub"):
                 arr[:] = -1
-            for b, (s, e) in enumerate(chunks):
-                arr[b, :e - s] = np.stack([steps[t][key] for t in range(s, e)])
+            for b, part in enumerate(parts):
+                arr[b, :len(part[key])] = part[key]
             out[key] = arr
         dev = self.device
         flat = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(dev)   # noqa: E731
@@ -471,9 +297,9 @@ class CommandAgent(Student):
         for key in ("ability", "target_kind", "target_token", "cell", "sub"):
             batch[key] = flat(out[key].astype(np.int64))
         batch["queued"] = flat(out["queued"])
-        style = flat(np.array([int(steps[s]["style"]) for s, _ in chunks], dtype=np.int64))
-        h = flat(np.stack([steps[s]["h"] for s, _ in chunks]).astype(np.float32)).unsqueeze(0)
-        c = flat(np.stack([steps[s]["c"] for s, _ in chunks]).astype(np.float32)).unsqueeze(0)
+        style = flat(np.array([int(part["style"][0]) for part in parts], dtype=np.int64))
+        h = flat(np.stack([part["h"][0] for part in parts]).astype(np.float32)).unsqueeze(0)
+        c = flat(np.stack([part["c"][0] for part in parts]).astype(np.float32)).unsqueeze(0)
         valid = np.zeros((B, L), dtype=bool)
         for b, (s, e) in enumerate(chunks):
             valid[b, :e - s] = True
@@ -483,14 +309,14 @@ class CommandAgent(Student):
     def _evaluate(self, chunks: list[tuple[int, int]], with_policy: bool, with_ref: bool):
         batch, style, state, rows = self._batch(chunks)
         enc, _ = self.net.encode(batch["spatial"], batch["scalars"], batch["entities"], style, state)
-        enc = _subset(enc, rows)
+        enc = enc.rows(rows)
         flat = {k: v.flatten(0, 1)[rows] for k, v in batch.items()
                 if k not in ("spatial", "scalars", "entities")}
         ref_enc = None
         if with_ref and self.ref_net is not None:
             with torch.no_grad():
                 ref_enc, _ = self.ref_net.encode(batch["spatial"], batch["scalars"], batch["entities"], style, state)
-                ref_enc = _subset(ref_enc, rows)
+                ref_enc = ref_enc.rows(rows)
         evaluation = policy_eval(self.net, enc, flat, self.ref_net, ref_enc) if with_policy else None
         return enc, evaluation
 
@@ -529,7 +355,7 @@ class CommandAgent(Student):
 
         self.net.train()
         try:
-            old_logp = np.array([float(s["log_prob"]) for s in buf.steps], dtype=np.float32)
+            old_logp = buf.log_probs()
             sums: defaultdict[str, float] = defaultdict(float)
             count = 0
             grad_norms: list[float] = []

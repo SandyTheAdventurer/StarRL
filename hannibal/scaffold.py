@@ -7,8 +7,6 @@ import math
 from collections.abc import Iterable
 
 import numpy as np
-import torch
-import torch.nn.functional as F
 from sc2.bot_ai import BotAI
 from sc2.data import DisplayType, Race
 from sc2.ids.ability_id import AbilityId
@@ -448,6 +446,15 @@ class TypeIndexedUnits(Units):
         return self.of_type(unit_types)
 
 
+def nearest_cells(n_in: int, n_out: int) -> np.ndarray:
+    """Which of n_in cells each of n_out cells shows, resizing to the nearest one: the same
+    cells as torch's F.interpolate(mode="nearest"), which the networks were trained with."""
+    if n_in == n_out:
+        return np.arange(n_out)
+    cells = np.floor(np.arange(n_out, dtype=np.float32) * (np.float32(n_in) / np.float32(n_out)))
+    return np.minimum(cells.astype(np.int64), n_in - 1)
+
+
 class Scaffold(BotAI):
     def _prepare_units(self) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]
         super()._prepare_units()
@@ -691,17 +698,15 @@ class Scaffold(BotAI):
     def _resize_map(layer: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
         if layer.shape == (target_h, target_w):
             return layer.astype(np.float32)
-        tensor  = torch.from_numpy(layer).unsqueeze(0).unsqueeze(0)
-        resized = F.interpolate(tensor, size=(target_h, target_w), mode="nearest")
-        return resized.squeeze(0).squeeze(0).cpu().numpy().astype(np.float32)
+        rows, cols = nearest_cells(layer.shape[0], target_h), nearest_cells(layer.shape[1], target_w)
+        return layer[rows[:, None], cols].astype(np.float32)
 
     @staticmethod
     def _resize_map_channels(layer: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
         if layer.shape[1:] == (target_h, target_w):
             return layer.astype(np.float32)
-        tensor  = torch.from_numpy(layer).unsqueeze(0)
-        resized = F.interpolate(tensor, size=(target_h, target_w), mode="nearest")
-        return resized.squeeze(0).cpu().numpy().astype(np.float32)
+        rows, cols = nearest_cells(layer.shape[1], target_h), nearest_cells(layer.shape[2], target_w)
+        return layer[:, rows[:, None], cols].astype(np.float32)
 
     # =========================================================================
     # ACTION DISPATCH
@@ -845,8 +850,10 @@ class Scaffold(BotAI):
     # ACTION MASK
     # =========================================================================
 
-    async def get_action_mask(self) -> torch.Tensor:
+    async def get_action_mask(self) -> "torch.Tensor":
         """Return a boolean mask where True = action is legal right now."""
+        import torch        # only arch4 uses this; arch5's game processes run without torch
+
         mask = torch.ones(self.total_actions, dtype=torch.bool)
 
         # ── pre-compute shared predicates ────────────────────────────────────

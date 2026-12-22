@@ -24,7 +24,7 @@ import torch
 from hannibal.actions import N_ABILITIES
 from hannibal.command_net import CommandNet, LossWeights, NetConfig, imitation_loss, policy_eval
 from hannibal.imitation import GameData, to_device
-from hannibal.rl5 import _ABILITY_NAMES
+from hannibal.playing import ABILITY_NAMES
 from hannibal.observation import GAME_TIME_NORM, N_OWN_TOKENS
 
 ARRAYS = ("spatial", "scalars", "entities", "available", "ability", "units", "target_kind", "target_token",
@@ -32,7 +32,7 @@ ARRAYS = ("spatial", "scalars", "entities", "available", "ability", "units", "ta
 FLAT = ("available", "ability", "units", "target_kind", "target_token", "cell", "sub", "queued")
 
 
-ABILITY = {name: i for i, name in enumerate(_ABILITY_NAMES)}
+ABILITY = {name: i for i, name in enumerate(ABILITY_NAMES)}
 
 
 def crop(game: GameData, start: int) -> GameData:

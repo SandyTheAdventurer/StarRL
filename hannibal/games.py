@@ -20,7 +20,9 @@ python-sc2 needs three fixes for that, which allow_concurrent_games() applies:
 
 import asyncio
 import atexit
+import ctypes
 import logging
+import signal
 import subprocess
 import types
 
@@ -37,11 +39,19 @@ logger = logging.getLogger(__name__)
 _applied = False
 
 
+def die_with_parent(sig: int = signal.SIGTERM) -> None:
+    """Have the kernel send this process a signal when the one that started it ends, however
+    it ends: a killed trainer must not leave games of 1 GB each behind."""
+    ctypes.CDLL(None).prctl(1, int(sig), 0, 0, 0)       # PR_SET_PDEATHSIG
+
+
 class _OwnSessionPopen(subprocess.Popen[bytes]):
-    """subprocess.Popen in a session of its own, out of reach of the terminal's Ctrl+C."""
+    """subprocess.Popen in a session of its own, out of reach of the terminal's Ctrl+C, that
+    ends when this process does."""
 
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("start_new_session", True)
+        kwargs.setdefault("preexec_fn", lambda: die_with_parent(signal.SIGKILL))
         super().__init__(*args, **kwargs)
 
 

@@ -72,7 +72,8 @@ class Student(Scaffold):
         def tensor(a) -> torch.Tensor:
             return torch.from_numpy(a).to(dev).float().unsqueeze(0).unsqueeze(0)
 
-        with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+        # One step at a time, full precision is a third faster than bf16.
+        with torch.no_grad():
             enc, self._state = self.net.encode(tensor(observation.spatial), tensor(observation.scalars),
                                                tensor(observation.entities), self.style, self._state)
             available = torch.from_numpy(context.availability_bits()).to(dev)

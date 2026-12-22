@@ -1,7 +1,7 @@
 # Teachers play the opening, then the model takes over (python3 -m tools.matched tools/handover_check.toml).
 new = "checkpoints/arch5_late/best.pt"
 out = "reports/handover_check.jsonl"
-processes = 4
+processes = 6
 pairs = 20                 # the first 20 matchups of late_game_matched.jsonl, where the model played alone
 time_limit_minutes = 30
 seed = 31

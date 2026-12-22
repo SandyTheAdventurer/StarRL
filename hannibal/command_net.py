@@ -18,6 +18,7 @@ earlier ones. During imitation the recorded commands are fed back (teacher forci
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -81,6 +82,11 @@ class NetConfig:
     goal_core: bool = False     # add a vector for the style to the core too (tools/goals.py)
 
 
+# Batches with more rows than this work the encoders out a second time in the backward pass
+# instead of keeping every activation, which wouldn't fit in 4 GB.
+RECOMPUTE_ABOVE = 256
+
+
 class MapEncoder(nn.Module):
     """A small U-Net: 64 -> 32 -> 16 -> 8 down, a position-aware vector from the 8x8
     map, and back up to 64x64 per-cell features with skip connections."""
@@ -106,30 +112,58 @@ class MapEncoder(nn.Module):
         self.u1 = up(64 + 32, 32)   # 32x32
         self.u0 = up(32 + 16, cfg.d_map)  # 64x64
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.training and torch.is_grad_enabled():
-            # Recompute in the backward pass: the 64x64 activations of a training batch
-            # don't all fit in 4 GB next to the transformer's.
-            out = checkpoint(self._forward, x, use_reentrant=False)
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, MapFeatures]:
+        """The image vector, and the per-cell features for when they are asked for."""
+        if self.training and torch.is_grad_enabled() and len(x) > RECOMPUTE_ABOVE:
+            out = checkpoint(self._down, x, use_reentrant=False)
             assert out is not None
-            return out[0], out[1]
-        return self._forward(x)
+        else:
+            out = self._down(x)
+        return out[0], MapFeatures(self.up, out[1:])
 
-    def _forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _down(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
         s0 = self.stem(x)
         s1 = self.d1(s0)
         s2 = self.d2(s1)
         s3 = self.d3(s2)
-        vec = self.vector(self.squeeze(s3))
+        return self.vector(self.squeeze(s3)), s0, s1, s2, s3    # (B, d_vector) and the skip connections
+
+    def up(self, s0: torch.Tensor, s1: torch.Tensor, s2: torch.Tensor, s3: torch.Tensor) -> torch.Tensor:
         u = self.u2(torch.cat([F.interpolate(s3, scale_factor=2.0), s2], 1))
         u = self.u1(torch.cat([F.interpolate(u, scale_factor=2.0), s1], 1))
-        u = self.u0(torch.cat([F.interpolate(u, scale_factor=2.0), s0], 1))
-        return vec, u                                           # (B, d_vector), (B, d_map, 64, 64)
+        return self.u0(torch.cat([F.interpolate(u, scale_factor=2.0), s0], 1))      # (B, d_map, 64, 64)
+
+
+class MapFeatures:
+    """The map encoder's per-cell features, worked out only for the rows that need them.
+    They are most of the encoder's work, and only orders with a target read them, which
+    about one step in ten has."""
+
+    def __init__(self, up: Callable[..., torch.Tensor], skips: tuple[torch.Tensor, ...]):
+        self._up, self.skips = up, skips
+        self._done: torch.Tensor | None = None
+        self._place: torch.Tensor | None = None      # row -> its place in _done, or -1
+
+    def prepare(self, rows: torch.Tensor) -> None:
+        """Work out these rows' features at once. at() then serves these rows only."""
+        self._place = rows.new_full((len(self.skips[0]),), -1)
+        self._place[rows] = torch.arange(len(rows), device=rows.device)
+        self._done = self._up(*(s[rows] for s in self.skips))
+
+    def at(self, rows: torch.Tensor) -> torch.Tensor:
+        if self._done is None:
+            self.prepare(torch.arange(len(self.skips[0]), device=self.skips[0].device))
+        assert self._done is not None and self._place is not None
+        place = self._place[rows]
+        assert place.is_cuda or bool((place >= 0).all()), "features asked for rows that weren't prepared"
+        return self._done[place]
 
 
 class TokenEncoder(nn.Module):
-    """Transformer over the 376 entity tokens. Returns per-token outputs and a pooled
-    vector (mean per group plus log count per group)."""
+    """Transformer over the entity tokens. Returns per-token outputs for the 376 slots and a
+    pooled vector (mean per group plus log count per group). Empty slots are masked and give
+    zeros, so only as many slots as the fullest row uses go through the layers (70% of them
+    are empty on average)."""
 
     numeric_columns: torch.Tensor  # pyright: ignore[reportUninitializedInstanceVariable]  (a buffer)
 
@@ -147,9 +181,19 @@ class TokenEncoder(nn.Module):
         self.pool = nn.Sequential(nn.Linear(N_GROUPS * (d + 1), cfg.d_vector), nn.SiLU())
         self.register_buffer("numeric_columns", torch.tensor(NUMERIC_COLUMNS), persistent=False)
 
-    def forward(self, entities: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        type_idx = entities[..., 0].round().long().clamp(0, N_UNIT_TYPES - 1)
-        valid = type_idx > 0                                          # (B, N)
+    def forward(self, entities: torch.Tensor, most: int | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """most: at least as many slots as any row uses, if that is known."""
+        R, N, F_ = entities.shape
+        all_types = entities[..., 0].round().long().clamp(0, N_UNIT_TYPES - 1)
+        all_valid = all_types > 0                                      # (R, N)
+        if most is None:
+            most = max(1, int(all_valid.sum(1).max())) if R else 1
+        n = min(N, (most + 15) // 16 * 16)
+        # Each row's used slots first, in their order.
+        slots = torch.argsort(all_valid.to(torch.int8), dim=1, descending=True, stable=True)[:, :n]
+        entities = entities.gather(1, slots.unsqueeze(-1).expand(-1, -1, F_))
+        type_idx, valid = all_types.gather(1, slots), all_valid.gather(1, slots)
+
         group = entities[..., 1].round().long().clamp(0, N_GROUPS - 1)
         order = entities[..., TOKEN_ORDER_COLUMN].round().long().clamp(0, N_ABILITIES - 1)
         numeric = entities.index_select(-1, self.numeric_columns)
@@ -158,8 +202,11 @@ class TokenEncoder(nn.Module):
         pad = ~valid
         pad[:, 0] &= valid.any(1)
         if self.training and torch.is_grad_enabled():
-            for layer in self.transformer.layers:      # recomputed in the backward pass
-                x = checkpoint(layer, x, None, pad, use_reentrant=False)
+            for layer in self.transformer.layers:
+                if R > RECOMPUTE_ABOVE:
+                    x = checkpoint(layer, x, None, pad, use_reentrant=False)
+                else:
+                    x = layer(x, None, pad)
             assert self.transformer.norm is not None
             x = self.transformer.norm(x)
         else:
@@ -171,7 +218,8 @@ class TokenEncoder(nn.Module):
         means = torch.einsum("bng,bnd->bgd", onehot, x) / counts.clamp(min=1.0).unsqueeze(-1)
         count_feat = (torch.log1p(counts) / math.log1p(N_TOKENS)).unsqueeze(-1)
         pooled = self.pool(torch.cat([means, count_feat], -1).flatten(1))
-        return x, pooled, valid
+        out = x.new_zeros(R, N, x.shape[-1]).scatter(1, slots.unsqueeze(-1).expand(-1, -1, x.shape[-1]), x)
+        return out, pooled, all_valid
 
 
 @dataclass
@@ -180,8 +228,25 @@ class Encoded:
     core: torch.Tensor        # (R, d_core)
     tokens: torch.Tensor      # (R, N_TOKENS, d_token)
     token_valid: torch.Tensor  # (R, N_TOKENS) bool
-    map_features: torch.Tensor  # (R, d_map, 64, 64)
+    map: MapFeatures
     value: torch.Tensor       # (R,)
+    index: torch.Tensor | None = None   # the rows' places in map, if they are some of its rows
+
+    @property
+    def map_features(self) -> torch.Tensor:
+        """(R, d_map, 64, 64)"""
+        return self.map.at(self._places())
+
+    def _places(self) -> torch.Tensor:
+        return torch.arange(len(self.core), device=self.core.device) if self.index is None else self.index
+
+    def rows(self, idx: torch.Tensor) -> Encoded:
+        return Encoded(self.core[idx], self.tokens[idx], self.token_valid[idx], self.map, self.value[idx],
+                       self._places()[idx])
+
+    def prepare_map(self, idx: torch.Tensor) -> None:
+        """Work out the map features of these rows, the only ones that will be asked for."""
+        self.map.prepare(self._places()[idx])
 
 
 class CommandNet(nn.Module):
@@ -234,10 +299,10 @@ class CommandNet(nn.Module):
 
     def encode(self, spatial: torch.Tensor, scalars: torch.Tensor, entities: torch.Tensor,
                style: torch.Tensor, state: tuple[torch.Tensor, torch.Tensor] | None = None,
-               ) -> tuple[Encoded, tuple[torch.Tensor, torch.Tensor]]:
+               most: int | None = None) -> tuple[Encoded, tuple[torch.Tensor, torch.Tensor]]:
         """spatial (B, T, C, 64, 64), scalars (B, T, S), entities (B, T, N, F), style (B,)."""
         B, T = scalars.shape[:2]
-        tokens, pooled, valid = self.tokens(entities.flatten(0, 1))
+        tokens, pooled, valid = self.tokens(entities.flatten(0, 1), most)
         vec, map_features = self.map(spatial.flatten(0, 1))
         style_vec = self.style_embed(style).unsqueeze(1).expand(B, T, -1)
         sc = self.scalars(torch.cat([scalars, style_vec], -1))
@@ -305,13 +370,24 @@ class CommandNet(nn.Module):
 
     def next_context(self, enc: Encoded, context: torch.Tensor, ability: torch.Tensor, selected: torch.Tensor,
                      target_kind: torch.Tensor, target_token: torch.Tensor, cell: torch.Tensor) -> torch.Tensor:
+        target = self.token_target(enc, target_kind, target_token)
+        points = (target_kind == int(TargetKind.POINT)).nonzero().squeeze(1)
+        if len(points):
+            at = self.cell_embed(self.cell_features(enc.rows(points), cell[points]))
+            target = target.index_copy(0, points, at.to(target.dtype))
+        return self.advance(enc, context, ability, selected, target)
+
+    @staticmethod
+    def token_target(enc: Encoded, target_kind: torch.Tensor, target_token: torch.Tensor) -> torch.Tensor:
+        """The targeted tokens' features, and zeros for the rows that don't target one."""
+        slot = target_token.clamp(min=0).view(-1, 1, 1).expand(-1, 1, enc.tokens.shape[-1])
+        token = enc.tokens.gather(1, slot).squeeze(1)
+        return torch.where(target_kind.unsqueeze(-1) == int(TargetKind.TOKEN), token, torch.zeros_like(token))
+
+    def advance(self, enc: Encoded, context: torch.Tensor, ability: torch.Tensor, selected: torch.Tensor,
+                target: torch.Tensor) -> torch.Tensor:
         sel = selected.to(enc.tokens.dtype)
         mean_sel = torch.einsum("rn,rnd->rd", sel, enc.tokens[:, :N_OWN_TOKENS]) / sel.sum(1, keepdim=True).clamp(min=1)
-        tok = enc.tokens.gather(1, target_token.clamp(min=0).view(-1, 1, 1).expand(-1, 1, enc.tokens.shape[-1])).squeeze(1)
-        cel = self.cell_embed(self.cell_features(enc, cell))
-        kind = target_kind.unsqueeze(-1)
-        target = torch.where(kind == int(TargetKind.TOKEN), tok,
-                             torch.where(kind == int(TargetKind.POINT), cel, torch.zeros_like(tok)))
         inp = torch.cat([self.ability_embed(ability), mean_sel, target], -1)
         return self.gru(inp.to(context.dtype), context)
 
@@ -421,6 +497,14 @@ class LossWeights:
     value: float = 0.1
 
 
+def _prepare_targets(enc: Encoded, kinds: torch.Tensor, n_cmd: torch.Tensor) -> None:
+    """Work out the map features of the rows that have an order with a target."""
+    given = torch.arange(kinds.shape[1], device=kinds.device) < n_cmd.unsqueeze(1)
+    rows = (given & (kinds != int(TargetKind.NONE))).any(1).nonzero().squeeze(1)
+    if len(rows):
+        enc.prepare_map(rows)
+
+
 def imitation_loss(net: CommandNet, enc: Encoded, batch: dict[str, torch.Tensor],
                    w: LossWeights) -> tuple[torch.Tensor, dict[str, float]]:
     """Teacher-forced loss over a batch of R steps.
@@ -438,81 +522,84 @@ def imitation_loss(net: CommandNet, enc: Encoded, batch: dict[str, torch.Tensor]
     n_cmd = (labels != END_STEP).long().cumprod(1).sum(1)          # commands before the first END
     k_eff = min(K, int(n_cmd.max().item()) + 1)
 
+    _prepare_targets(enc, batch["target_kind"], n_cmd)
     context = torch.tanh(net.context_init(enc.core))
     sums = {k: enc.core.new_zeros(()) for k in ("ability", "selection", "target", "sub", "queued")}
     counts = {k: enc.core.new_zeros(()) for k in sums}
     hits = {k: enc.core.new_zeros(()) for k in ("ability", "ability_cmd", "which", "selection", "target", "sub",
                                                 "p_end", "is_end")}
-    rows = torch.arange(R, device=labels.device)
+    live = torch.arange(R, device=labels.device)        # the rows still decoding: commands and the END
+    step = enc                                          # enc, for those rows
     used = torch.zeros(R, N_OWN_TOKENS, dtype=torch.bool, device=labels.device)
 
     for i in range(k_eff):
-        live = n_cmd >= i                                           # rows still decoding: commands and the END
-        is_cmd = n_cmd > i                                          # rows whose label i is a real command
-        a = labels[:, i].clamp(min=0)
-        free = available & ~used.unsqueeze(2)
-        logits = net.ability_logits(enc, context, free)
+        is_cmd = n_cmd[live] > i                                    # whether label i is a real command
+        a = labels[live, i].clamp(min=0)
+        free = available[live] & ~used.unsqueeze(2)
+        logits = net.ability_logits(step, context, free)
         ce = F.cross_entropy(logits.float(), a, reduction="none")
-        weight = torch.where(a == END_STEP, w.end_step, 1.0) * live
-        label_weight = command_weight[:, i] if command_weight is not None else 1.0
+        weight = torch.where(a == END_STEP, w.end_step, 1.0)
+        label_weight = command_weight[live, i] if command_weight is not None else torch.ones_like(weight)
         sums["ability"] += (ce * weight * label_weight).sum()
         counts["ability"] += weight.sum()
         pred = logits.argmax(1)
-        hits["ability"] += ((pred == a) & live).sum()
+        hits["ability"] += (pred == a).sum()
         hits["ability_cmd"] += ((pred == a) & is_cmd).sum()
         # Which ability, given that there is a command: the best guess other than END.
         which = logits.detach().clone()
         which[:, END_STEP] = -1e9
         hits["which"] += ((which.argmax(1) == a) & is_cmd).sum()
-        # Calibration of "end the step now": predicted versus actual, over live rows.
-        hits["p_end"] += (logits.detach().float().softmax(1)[:, END_STEP] * live).sum()
-        hits["is_end"] += ((a == END_STEP) & live).sum()
+        # Calibration of "end the step now": predicted versus actual.
+        hits["p_end"] += logits.detach().float().softmax(1)[:, END_STEP].sum()
+        hits["is_end"] += (a == END_STEP).sum()
 
-        if not is_cmd.any():
+        # The rest is for the rows that give a command. They are also the next round's rows.
+        go = is_cmd.nonzero().squeeze(1)
+        if not len(go):
             break
+        live, step, context, used = live[go], step.rows(go), context[go], used[go]
+        a, free, label_weight = a[go], free[go], label_weight[go]
         # A unit gets one order a step, as the teachers' StepPlan does it.
-        eligible = free[rows, :, a] & is_cmd.unsqueeze(1)                 # (R, N_OWN)
-        sel_label = batch["units"][:, i] & eligible
-        sel_logits = net.selection_logits(enc, context, a).float()
+        eligible = free[torch.arange(len(go), device=go.device), :, a]    # (rows, N_OWN)
+        sel_label = batch["units"][live, i] & eligible
+        sel_logits = net.selection_logits(step, context, a).float()
         bce = F.binary_cross_entropy_with_logits(sel_logits, sel_label.float(), reduction="none")
         per_row = (bce * eligible).sum(1) / eligible.sum(1).clamp(min=1)
         builder_ce = F.cross_entropy(sel_logits.masked_fill(~eligible, -1e9),
                                      sel_label.long().argmax(1), reduction="none")
         per_row = torch.where(net.builder_mask[a], builder_ce, per_row)
-        sums["selection"] += (per_row * is_cmd * label_weight).sum()
-        counts["selection"] += is_cmd.sum()
+        sums["selection"] += (per_row * label_weight).sum()
+        counts["selection"] += len(go)
         exact = ((sel_logits > 0) == sel_label) | ~eligible
-        hits["selection"] += (exact.all(1) & is_cmd).sum()
+        hits["selection"] += exact.all(1).sum()
 
-        kind = batch["target_kind"][:, i]
-        has_t = is_cmd & (kind != int(TargetKind.NONE))
-        t_logits, t_input = net.target_logits(enc, context, a, sel_label)
-        t_label = torch.where(kind == int(TargetKind.TOKEN), batch["target_token"][:, i].clamp(min=0),
-                              N_TOKENS + batch["cell"][:, i].clamp(min=0))
-        t_ce = F.cross_entropy(t_logits.float(), t_label, reduction="none")
-        sums["target"] += (t_ce * has_t * label_weight).sum()
-        counts["target"] += has_t.sum()
-        hits["target"] += ((t_logits.argmax(1) == t_label) & has_t).sum()
+        kind, token, cell = batch["target_kind"][live, i], batch["target_token"][live, i], batch["cell"][live, i]
+        aimed = (kind != int(TargetKind.NONE)).nonzero().squeeze(1)
+        if len(aimed):
+            part = step.rows(aimed)
+            t_logits, t_input = net.target_logits(part, context[aimed], a[aimed], sel_label[aimed])
+            t_label = torch.where(kind[aimed] == int(TargetKind.TOKEN), token[aimed].clamp(min=0),
+                                  N_TOKENS + cell[aimed].clamp(min=0))
+            t_ce = F.cross_entropy(t_logits.float(), t_label, reduction="none")
+            sums["target"] += (t_ce * label_weight[aimed]).sum()
+            counts["target"] += len(aimed)
+            hits["target"] += (t_logits.argmax(1) == t_label).sum()
 
-        is_point = is_cmd & (kind == int(TargetKind.POINT))
-        cell = batch["cell"][:, i]
-        s_logits = net.sub_logits(t_input, net.cell_features(enc, cell)).float()
-        s_label = batch["sub"][:, i].clamp(min=0)
-        s_ce = F.cross_entropy(s_logits, s_label, reduction="none")
-        sums["sub"] += (s_ce * is_point * label_weight).sum()
-        counts["sub"] += is_point.sum()
-        hits["sub"] += ((s_logits.argmax(1) == s_label) & is_point).sum()
+            is_point = kind[aimed] == int(TargetKind.POINT)
+            s_logits = net.sub_logits(t_input, net.cell_features(part, cell[aimed])).float()
+            s_label = batch["sub"][live[aimed], i].clamp(min=0)
+            s_ce = F.cross_entropy(s_logits, s_label, reduction="none")
+            sums["sub"] += (s_ce * is_point * label_weight[aimed]).sum()
+            counts["sub"] += is_point.sum()
+            hits["sub"] += ((s_logits.argmax(1) == s_label) & is_point).sum()
 
         q_logit = net.queued_logit(context, a).float()
-        q_bce = F.binary_cross_entropy_with_logits(q_logit, batch["queued"][:, i].float(), reduction="none")
-        sums["queued"] += (q_bce * is_cmd * label_weight).sum()
-        counts["queued"] += is_cmd.sum()
+        q_bce = F.binary_cross_entropy_with_logits(q_logit, batch["queued"][live, i].float(), reduction="none")
+        sums["queued"] += (q_bce * label_weight).sum()
+        counts["queued"] += len(go)
 
-        used |= sel_label
-        context = torch.where(is_cmd.unsqueeze(1),
-                              net.next_context(enc, context, a, sel_label, kind,
-                                               batch["target_token"][:, i], cell),
-                              context)
+        used = used | sel_label
+        context = net.next_context(step, context, a, sel_label, kind, token, cell)
 
     value_loss = F.smooth_l1_loss(enc.value.float(), batch["returns"])
     loss = value_loss * w.value
@@ -605,86 +692,91 @@ def policy_eval(net: CommandNet, enc: Encoded, batch: dict[str, torch.Tensor],
     rn: CommandNet = ref_net if ref_net is not None else net      # unused without a reference
     ref_e: Encoded = ref_enc if ref_enc is not None else enc
 
+    _prepare_targets(enc, batch["target_kind"], n_cmd)
+    if with_ref:
+        _prepare_targets(ref_e, batch["target_kind"], n_cmd)
     context = torch.tanh(net.context_init(enc.core))
     ref_context = torch.tanh(rn.context_init(ref_e.core)) if with_ref else context
     zero = enc.core.new_zeros(R, dtype=torch.float32)
     log_prob, entropy, kl = zero.clone(), zero.clone(), zero.clone()
     kl_parts = {k: enc.core.new_zeros((), dtype=torch.float32)
                 for k in ("ability", "selection", "target", "sub", "queued")}
-    rows = torch.arange(R, device=labels.device)
+    live = torch.arange(R, device=labels.device)        # the rows still decoding: commands and the END
     used = torch.zeros(R, N_OWN_TOKENS, dtype=torch.bool, device=labels.device)
 
-    def add_kl(part: str, value: torch.Tensor, mask: torch.Tensor) -> None:
+    def add_kl(part: str, at: torch.Tensor, value: torch.Tensor) -> None:
         nonlocal kl
-        value = value * mask
-        kl = kl + value
+        kl = kl.index_add(0, at, value)
         kl_parts[part] = kl_parts[part] + value.detach().sum()
 
     for i in range(k_eff):
-        live = (n_cmd >= i).float()
-        is_cmd = n_cmd > i
-        cmd = is_cmd.float()
-        a = labels[:, i].clamp(min=0)
-        free = available & ~used.unsqueeze(2)
-
+        a = labels[live, i].clamp(min=0)
+        free = available[live] & ~used.unsqueeze(2)
         logits = net.ability_logits(enc, context, free).float()
         logp_all = logits.log_softmax(-1)
-        log_prob = log_prob + logp_all.gather(1, a.unsqueeze(1)).squeeze(1) * live
-        entropy = entropy - (logp_all.exp() * logp_all).sum(-1) * live
+        log_prob = log_prob.index_add(0, live, logp_all.gather(1, a.unsqueeze(1)).squeeze(1))
+        entropy = entropy.index_add(0, live, -(logp_all.exp() * logp_all).sum(-1))
         if with_ref:
             with torch.no_grad():
                 ref_logits = rn.ability_logits(ref_e, ref_context, free)
-            add_kl("ability", _categorical_kl(logits, ref_logits), live)
-        if not is_cmd.any():
-            break
+            add_kl("ability", live, _categorical_kl(logits, ref_logits))
 
-        eligible = free[rows, :, a] & is_cmd.unsqueeze(1)
-        chosen = batch["units"][:, i] & eligible
+        # The rest is for the rows that give a command. They are also the next round's rows.
+        go = (n_cmd[live] > i).nonzero().squeeze(1)
+        if not len(go):
+            break
+        live, enc, context, used, a, free = live[go], enc.rows(go), context[go], used[go], a[go], free[go]
+        if with_ref:
+            ref_e, ref_context = ref_e.rows(go), ref_context[go]
+
+        eligible = free[torch.arange(len(go), device=go.device), :, a]
+        chosen = batch["units"][live, i] & eligible
+        build = net.builder_mask[a]
         sel_logits = net.selection_logits(enc, context, a).float()
         builder_logits = sel_logits.masked_fill(~eligible, -1e9)
         builder_lp = (builder_logits.log_softmax(-1) * chosen).sum(1)
-        log_prob = log_prob + torch.where(net.builder_mask[a], builder_lp,
-                                           _selection_log_prob(sel_logits, eligible, chosen))
+        lp = torch.where(build, builder_lp, _selection_log_prob(sel_logits, eligible, chosen))
         if with_ref:
             with torch.no_grad():
                 ref_sel = rn.selection_logits(ref_e, ref_context, a)
             # Regularize the raw Bernoulli choices before the empty-set fallback.
             build_kl = _categorical_kl(builder_logits, ref_sel.float().masked_fill(~eligible, -1e9))
-            add_kl("selection", torch.where(net.builder_mask[a], build_kl,
-                                             (_bernoulli_kl(sel_logits, ref_sel) * eligible).sum(1)), cmd)
+            add_kl("selection", live, torch.where(build, build_kl,
+                                                  (_bernoulli_kl(sel_logits, ref_sel) * eligible).sum(1)))
 
-        kind = batch["target_kind"][:, i]
-        has_t = is_cmd & (kind != int(TargetKind.NONE))
-        t_logits, t_input = net.target_logits(enc, context, a, chosen)
-        t_label = torch.where(kind == int(TargetKind.TOKEN), batch["target_token"][:, i].clamp(min=0),
-                              N_TOKENS + batch["cell"][:, i].clamp(min=0))
-        t_logp = t_logits.float().log_softmax(-1)
-        log_prob = log_prob + t_logp.gather(1, t_label.unsqueeze(1)).squeeze(1) * has_t
-        is_point = is_cmd & (kind == int(TargetKind.POINT))
-        cell = batch["cell"][:, i]
-        s_logits = net.sub_logits(t_input, net.cell_features(enc, cell)).float()
-        s_label = batch["sub"][:, i].clamp(min=0)
-        log_prob = log_prob + s_logits.log_softmax(-1).gather(1, s_label.unsqueeze(1)).squeeze(1) * is_point
+        kind, token, cell = batch["target_kind"][live, i], batch["target_token"][live, i], batch["cell"][live, i]
+        aimed = (kind != int(TargetKind.NONE)).nonzero().squeeze(1)
+        if len(aimed):
+            part, at = enc.rows(aimed), cell[aimed]
+            t_logits, t_input = net.target_logits(part, context[aimed], a[aimed], chosen[aimed])
+            t_label = torch.where(kind[aimed] == int(TargetKind.TOKEN), token[aimed].clamp(min=0),
+                                  N_TOKENS + at.clamp(min=0))
+            is_point = (kind[aimed] == int(TargetKind.POINT)).float()
+            s_logits = net.sub_logits(t_input, net.cell_features(part, at)).float()
+            s_label = batch["sub"][live[aimed], i].clamp(min=0)
+            lp = lp.index_add(0, aimed, t_logits.float().log_softmax(-1).gather(1, t_label.unsqueeze(1)).squeeze(1)
+                              + s_logits.log_softmax(-1).gather(1, s_label.unsqueeze(1)).squeeze(1) * is_point)
+            if with_ref:
+                with torch.no_grad():
+                    ref_part = ref_e.rows(aimed)
+                    ref_t, ref_t_input = rn.target_logits(ref_part, ref_context[aimed], a[aimed], chosen[aimed])
+                    ref_s = rn.sub_logits(ref_t_input, rn.cell_features(ref_part, at))
+                add_kl("target", live[aimed], _categorical_kl(t_logits, ref_t))
+                add_kl("sub", live[aimed], _categorical_kl(s_logits, ref_s) * is_point)
         q_logit = net.queued_logit(context, a).float()
         q = q_logit.sigmoid().clamp(1e-6, 1 - 1e-6)
-        log_prob = log_prob + torch.where(batch["queued"][:, i], q.log(), (1 - q).log()) * cmd
+        lp = lp + torch.where(batch["queued"][live, i], q.log(), (1 - q).log())
+        log_prob = log_prob.index_add(0, live, lp)
         if with_ref:
             with torch.no_grad():
-                ref_t, ref_t_input = rn.target_logits(ref_e, ref_context, a, chosen)
-                ref_s = rn.sub_logits(ref_t_input, rn.cell_features(ref_e, cell))
                 ref_q = rn.queued_logit(ref_context, a)
-            add_kl("target", _categorical_kl(t_logits, ref_t), has_t.float())
-            add_kl("sub", _categorical_kl(s_logits, ref_s), is_point.float())
-            add_kl("queued", _bernoulli_kl(q_logit, ref_q), cmd)
+            add_kl("queued", live, _bernoulli_kl(q_logit, ref_q))
 
-        used |= chosen
-        new_context = net.next_context(enc, context, a, chosen, kind, batch["target_token"][:, i], cell)
-        context = torch.where(is_cmd.unsqueeze(1), new_context, context)
+        used = used | chosen
+        context = net.next_context(enc, context, a, chosen, kind, token, cell)
         if with_ref:
             with torch.no_grad():
-                ref_new = rn.next_context(ref_e, ref_context, a, chosen, kind,
-                                               batch["target_token"][:, i], cell)
-                ref_context = torch.where(is_cmd.unsqueeze(1), ref_new, ref_context)
+                ref_context = rn.next_context(ref_e, ref_context, a, chosen, kind, token, cell)
 
     return PolicyEval(log_prob, entropy, kl, kl_parts)
 

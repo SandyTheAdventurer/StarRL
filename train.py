@@ -26,14 +26,14 @@ from typing import Any
 
 import matplotlib.pyplot as plt
 from alag import ALAG
-from sc2.data import AIBuild, Difficulty, Race, Result
-from sc2.player import Bot, Computer
+from sc2.data import Race, Result
+from sc2.player import Bot
 
 from hannibal.curriculum import LADDER_MAPS, Curriculum, Matchup, Stage, builtin_name
 from hannibal.evaluation import evaluate_agent, plot_radar_chart, update_elo
+from hannibal.game_process import make_opponent
 from hannibal.games import allow_concurrent_games, kill_all_games, play_game
 from opponents import SCRIPTED_BOTS
-from opponents.terran.noop_bot import NoopBot
 
 
 class PortpickerFilter(logging.Filter):
@@ -136,15 +136,6 @@ RECENT_SELFPLAY_WINDOWS = [5, 10]
 SELFPLAY_SAVE_WINDOW = 5
 ELO_INITIAL = 1200
 
-RACES = {"random": Race.Random, "terran": Race.Terran, "zerg": Race.Zerg, "protoss": Race.Protoss}
-AI_BUILDS = {
-    "random": AIBuild.RandomBuild,
-    "rush": AIBuild.Rush,
-    "timing": AIBuild.Timing,
-    "power": AIBuild.Power,
-    "macro": AIBuild.Macro,
-    "air": AIBuild.Air,
-}
 
 should_stop = False
 
@@ -354,20 +345,8 @@ class Game:
 
 
 def _make_opponent(matchup: Matchup, slot: Slot):
-    spec = matchup.spec
-    if spec.kind == "passive":
-        return Bot(RACES[matchup.race], NoopBot(), name="Passive")
-    if spec.kind == "builtin":
-        assert spec.difficulty is not None
-        return Computer(RACES[spec.race], Difficulty[spec.difficulty], AI_BUILDS[spec.build])
-    if spec.kind == "scripted":
-        assert matchup.bot is not None
-        race, bot_class = SCRIPTED_BOTS[matchup.bot]
-        return Bot(race, bot_class(), name=matchup.bot)
-    if spec.kind == "teacher":
-        assert matchup.bot is not None
-        teacher = TEACHERS[matchup.bot](seed=random.randrange(2**31), strict=False)
-        return Bot(Race.Zerg, teacher, name=matchup.name)
+    if matchup.spec.kind != "self":
+        return make_opponent(matchup)
     assert matchup.checkpoint is not None
     if slot.scipio is None:
         scipio_agent = _make_agent(train_mode=False, name="Scipio", compile_model=True)
@@ -608,10 +587,14 @@ class Trainer:
             **ppo,
         )
         self._load_or_start_checkpoint(state)
-        self.collector: Any = None
+        self.remote: Any = None
         if training.get("actor_processes", False):
-            self._start_actor_processes(ppo)
-            self.slots = [Slot(i, agent) for i, agent in enumerate(self.collector.agents)]
+            # Each game in a process of its own (hannibal/actors.py).
+            if ARCH_VERSION != 5:
+                raise ValueError(f"{TRAIN_CONFIG_PATH.name}, [training]: actor_processes needs arch 5")
+            from hannibal.actors import RemoteGames
+            self.remote = RemoteGames(self.learner, self.parallel_games, str(CHKPT_DIR))
+            self.slots = [Slot(i, agent) for i, agent in enumerate(self.remote.agents)]
         else:
             # Every slot plays with the learner's network; slot 0 is the learner itself.
             self.slots = [Slot(0, self.learner, Bot(Race.Zerg, self.learner, name="Hannibal"))]
@@ -671,25 +654,12 @@ class Trainer:
             for path in checkpoint_paths:
                 self.curriculum.add_snapshot(path.name)
 
-    def _start_actor_processes(self, ppo):
-        """[training] actor_processes: each game in a process of its own (hannibal/actors.py)."""
-        if ARCH_VERSION != 5:
-            raise ValueError(f"{TRAIN_CONFIG_PATH.name}, [training]: actor_processes needs arch 5")
-        from hannibal.actors import Collector, RemoteAgent
-        kwargs = dict(ppo, name="Hannibal", init_from=MODEL["init_from"])
-        agents = []
-        self.collector = Collector(self.learner, agents)
-        for _ in range(self.parallel_games):
-            agents.append(RemoteAgent(self.learner, kwargs, _make_opponent, _play_game, self.collector.add))
-
     async def run(self):
-        if self.collector:
-            for agent in self.collector.agents:
-                agent.start_reading()
-            self.collector.broadcast()
+        if self.remote:
+            self.remote.start()
         await asyncio.gather(*(self._play_games(slot) for slot in self.slots))
-        if self.collector:
-            await self.collector.close()
+        if self.remote:
+            await self.remote.close()
         if self.round_num >= self.rounds:
             self.tracker.event("finished", step=self.round_num, stage=self.curriculum.stage.name,
                                elo=round(self.elo_ratings[self.hannibal_name], 1))
@@ -714,7 +684,7 @@ class Trainer:
             self.games_started += 1
             game = self.start_game(slot)
             time_limit = self.curriculum.stages[game.stage_index].time_limit_minutes * 60
-            if self.collector:
+            if self.remote:
                 result = await slot.agent.play(game.matchup, game.map_name, time_limit)
             else:
                 assert slot.bot is not None

@@ -50,10 +50,11 @@ init_from = "checkpoints/arch5/run4/speedling_specialist/imitation_latest.pt"   
 [training]
 rounds = 3000       # games in total, counted across restarts
 save_every = 20     # save a snapshot every N games; snapshots are the self-play opponents
-actor_processes = true    # each game in a process of its own (hannibal/actors.py); needs about 2.6 GB of
-                          # RAM per game with its SC2, and rollout_size then counts all games together
-parallel_games = 3  # games played at a time, all training one network (an SC2 process
-                    # takes about 1.5 GB)
+actor_processes = true    # each game in a process of its own, and one more that runs the network
+                          # for all of them (hannibal/actors.py). A game takes about 1.1 GB of RAM,
+                          # nearly all of it SC2, the trainer and the network 3 GB together.
+                          # rollout_size then counts all games together
+parallel_games = 6  # games played at a time, all training one network
 
 [ppo]
 # CommandAgent's arguments of the same names (hannibal/rl5.py).
@@ -65,7 +66,7 @@ clip_range = 0.2
 max_grad_norm = 1.0
 ppo_epochs = 2
 vf_coef = 0.5
-rollout_size = 8192         # steps a game slot collects before an update (about 24 game minutes)
+rollout_size = 8192         # steps collected before an update (about 24 game minutes)
 minibatch_size = 512        # steps per gradient step, as seq_len-step sequences. 64 gave noise
 seq_len = 32
 kl_coef_start = 0.1         # weight of KL(policy || imitation policy), decaying
