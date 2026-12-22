@@ -43,13 +43,14 @@
 
 [model]
 arch = 5
-run = "speedling3"
-init_from = "checkpoints/arch5/run4/speedling_specialist/imitation_latest.pt"   # the imitation weights; also the
+run = "speedling4"
+init_from = "checkpoints/arch5_late/best.pt"   # RL, then the late game by imitation; also the
                                                            # frozen reference of the KL term
 
 [training]
 rounds = 3000       # games in total, counted across restarts
-save_every = 20     # save a snapshot every N games; snapshots are the self-play opponents
+save_every = 60     # save a snapshot (61 MB) every N games; snapshots are the self-play opponents
+start_stage = "medium"    # where a new run starts
 actor_processes = true    # each game in a process of its own, and one more that runs the network
                           # for all of them (hannibal/actors.py). A game takes about 1.1 GB of RAM,
                           # nearly all of it SC2, the trainer and the network 3 GB together.
@@ -78,6 +79,22 @@ free_style_fraction = 1.0   # games played as style 0 (this student only trained
 lr_schedule = "constant"
 precision = "bf16"
 
+[handover]
+# In this fraction of the games a teacher plays the opening and the model takes over
+# (hannibal/handover.py). A teacher's handover moves earlier when the model scores more than
+# earlier_above over the last `window` games from there, and later below later_below.
+# These games don't count toward ratings and promotions.
+fraction = 0.5
+window = 20
+earlier_above = 0.65
+later_below = 0.40
+step_minutes = 0.5
+jitter_minutes = 0.5        # each game's handover is up to this much earlier or later
+
+[handover.start]            # minutes
+roach_timing = 5.0
+macro_hlb = 6.0
+
 [pfsp]
 weighting = "hard"  # weight per snapshot, p = chance we beat it: "hard" (1 - p)^2,
                     # "variance" p (1 - p), "even" 1
@@ -88,7 +105,7 @@ memory = 20         # p follows roughly the last `memory` games against that sna
 # Metrics go to an alag run in <root>/<group>/<experiment>/, one step per round; run
 # `alag` to open the viewer.
 group = "hannibal"
-experiment = "arch5_speedling3"
+experiment = "arch5_speedling4"
 root = "logs"
 system_metrics = true
 stall_after_minutes = 45

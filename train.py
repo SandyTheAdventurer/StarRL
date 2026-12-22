@@ -33,6 +33,7 @@ from hannibal.curriculum import LADDER_MAPS, Curriculum, Matchup, Stage, builtin
 from hannibal.evaluation import evaluate_agent, plot_radar_chart, update_elo
 from hannibal.game_process import make_opponent
 from hannibal.games import allow_concurrent_games, kill_all_games, play_game
+from hannibal.handover import Handovers
 from opponents import SCRIPTED_BOTS
 
 
@@ -251,6 +252,7 @@ def _save_training_state(
     alag_experiment,
     milestones,
     results_by_opponent=None,
+    handovers=None,
 ):
     state = {
         "round_num": round_num,
@@ -265,6 +267,7 @@ def _save_training_state(
         "alag_experiment": alag_experiment,
         "milestones": sorted(milestones),
         "results_by_opponent": {label: list(results) for label, results in (results_by_opponent or {}).items()},
+        "handovers": handovers or {},
     }
     with TRAINING_STATE_PATH.open("w") as f:
         json.dump(state, f, indent=2, sort_keys=True)
@@ -342,6 +345,7 @@ class Game:
     stage_index: int
     hannibal_elo: float
     opponent_elo: float
+    handover: tuple[str, float] | None = None       # a teacher that plays until that minute
 
 
 def _make_opponent(matchup: Matchup, slot: Slot):
@@ -355,6 +359,14 @@ def _make_opponent(matchup: Matchup, slot: Slot):
     assert isinstance(scipio_agent, AgentClass)
     scipio_agent.load_checkpoint(CHKPT_DIR / matchup.checkpoint, load_optimizer=False, load_scheduler=False)
     return slot.scipio
+
+
+def _clock(minute: float) -> str:
+    return f"{int(minute)}:{int(minute % 1 * 60):02d}"
+
+
+def _opening(game: Game) -> str:
+    return f" {game.handover[0]} until {_clock(game.handover[1])}" if game.handover else ""
 
 
 async def _play_game(map_name, players, time_limit_seconds):
@@ -569,6 +581,16 @@ class Trainer:
         self.round_num = int(state.get("round_num", 0))
         if state.get("curriculum"):
             self.curriculum.load_state_dict(state["curriculum"])
+        elif training.get("start_stage"):
+            names = [stage.name for stage in self.curriculum.stages]
+            if training["start_stage"] not in names:
+                raise ValueError(f"{TRAIN_CONFIG_PATH.name}, [training]: start_stage must be one of {names}")
+            self.curriculum.stage_index = names.index(training["start_stage"])
+        self.handovers = Handovers.from_config(config, TEACHERS)
+        if self.handovers and not training.get("actor_processes"):
+            raise ValueError(f"{TRAIN_CONFIG_PATH.name}: [handover] needs [training] actor_processes")
+        if self.handovers and state.get("handovers"):
+            self.handovers.load_state_dict(state["handovers"])
         # Firsts already marked on the charts ("played:<opponent>", "beat:<opponent>").
         self.milestones = set(state.get("milestones", []))
         # The last OPPONENT_WINDOW results against each opponent, for vs_win_rate/*.
@@ -685,7 +707,7 @@ class Trainer:
             game = self.start_game(slot)
             time_limit = self.curriculum.stages[game.stage_index].time_limit_minutes * 60
             if self.remote:
-                result = await slot.agent.play(game.matchup, game.map_name, time_limit)
+                result = await slot.agent.play(game.matchup, game.map_name, time_limit, game.handover)
             else:
                 assert slot.bot is not None
                 players = [slot.bot, _make_opponent(game.matchup, slot)]
@@ -710,10 +732,11 @@ class Trainer:
             stage_index=self.curriculum.stage_index,
             hannibal_elo=self.elo_ratings.get(self.hannibal_name, ELO_INITIAL),
             opponent_elo=self.elo_ratings.get(matchup.name, ELO_INITIAL),
+            handover=self.handovers.sample(self.rng) if self.handovers and matchup.spec.kind != "self" else None,
         )
         logger.info(
             f"Slot {slot.index + 1}: [{stage.name}] hannibal vs {matchup.name} on {map_name} "
-            f"(ELO: {game.hannibal_elo:.0f} vs {game.opponent_elo:.0f})"
+            f"(ELO: {game.hannibal_elo:.0f} vs {game.opponent_elo:.0f}){_opening(game)}"
         )
         return game
 
@@ -736,6 +759,9 @@ class Trainer:
         self.round_num += 1
         round_num = self.round_num
         stage = self.curriculum.stages[game.stage_index]
+        if game.handover:
+            self._finish_handover(slot, game, result)
+            return
         logger.info(f"Round {round_num}/{self.rounds}, slot {slot.index + 1} vs {game.matchup.name}: {result}")
 
         # Ratings move from where they are now; other games may have moved them since
@@ -789,6 +815,27 @@ class Trainer:
         # Snapshots double as self-play opponents. One is also saved when a stage is
         # passed (its graduate joins the pool); run() saves one before stopping.
         if round_num % self.save_every == 0 or promoted:
+            self._save_snapshot()
+        self._save_state()
+
+    def _finish_handover(self, slot: Slot, game: Game, result: float):
+        """A game a teacher opened moves its slider. Ratings, win rates and promotions are for
+        the games the model plays alone."""
+        assert self.handovers is not None and game.handover is not None
+        teacher, minute = game.handover
+        logger.info(f"Round {self.round_num}/{self.rounds}, slot {slot.index + 1},{_opening(game)}, "
+                    f"vs {game.matchup.name}: {result}")
+        stats = {k.replace("env/", "handover_env/", 1): v for k, v in slot.agent.pop_stats().items()}
+        if slot.agent.model_steps:
+            moved = self.handovers.record(teacher, minute, result)
+            stats[f"handover/{teacher}_result"] = result
+            if moved is not None:
+                logger.info(f"Handover of {teacher} moves to {_clock(moved)}")
+                self.tracker.event("handover moved", step=self.round_num, teacher=teacher, minute=moved)
+        else:
+            stats = {k: v for k, v in stats.items() if not k.startswith("handover_env/")}   # it never took over
+        self.tracker.log(stats | self.handovers.metrics(), step=self.round_num)
+        if self.round_num % self.save_every == 0:
             self._save_snapshot()
         self._save_state()
 
@@ -855,6 +902,7 @@ class Trainer:
             alag_experiment=self.tracker.experiment,
             milestones=self.milestones,
             results_by_opponent=self.results_by_opponent,
+            handovers=self.handovers.state_dict() if self.handovers else None,
         )
 
 

@@ -159,12 +159,16 @@ class _Successor:
     def add(self, observation, context, encoded, reward) -> None:
         if self.playing():
             return
-        self.player.ask(pack_observation(observation, context.availability_bits()), decide=False)
+        # Training needs the LSTM state the model starts from, which comes with an answer.
+        self.player.ask(pack_observation(observation, context.availability_bits()), decide=self.player.train_mode)
 
     def finish(self, *_: Any, **__: Any) -> None:
         return None
 
     async def act(self, bot, observation, context) -> None:
+        if self.player.train_mode:
+            await self.player.play_step(bot, observation, context, bot.step_reward)
+            return
         decision = self.player.ask(pack_observation(observation, context.availability_bits()))
         assert decision is not None
         for code in decision.commands:
@@ -184,7 +188,7 @@ def handover(player: RemotePlayer, teacher: str, minute: float, seed: int):
 
     class Handover(Notes, TEACHERS[teacher]):
         async def on_start(self) -> None:
-            self._orders, self.student = Counter(), None
+            self._orders, self.student, self.step_reward = Counter(), None, 0.0
             ask_game_info_less(self.client)
             await super().on_start()
 
@@ -192,6 +196,15 @@ def handover(player: RemotePlayer, teacher: str, minute: float, seed: int):
             if self.student is None and self.time >= minute * 60:
                 self.student = successor
             await super().on_step(iteration)
+
+        def _compute_step_reward(self) -> float:
+            self.step_reward = super()._compute_step_reward()
+            return self.step_reward
+
+        async def on_end(self, game_result) -> None:
+            await super().on_end(game_result)
+            if player.train_mode:
+                player.finish(self, game_result)
 
         async def decide_style(self, plan) -> None:
             if self.student is None:
@@ -236,7 +249,8 @@ def make_opponent(matchup, network: Connection | None = None, snapshots: str = "
 def play(job: dict[str, Any], agent: RemotePlayer | None, network: Connection) -> tuple[str | None, dict[str, Any]]:
     """Play one game. Returns the result's name (None if the game crashed) and a report.
 
-    kind "train": the agent, which records, against job["matchup"].
+    kind "train": the agent, which records, against job["matchup"]. With job["handover"] =
+                  (teacher, minute), a teacher plays until then, and only the rest is recorded.
     kind "match": the network job["net"] against the built-in AI, with notes. With
                   job["handover"] = (teacher, minute), the teacher plays until then."""
     if job["kind"] == "train":
@@ -244,6 +258,9 @@ def play(job: dict[str, Any], agent: RemotePlayer | None, network: Connection) -
         agent.set_round_number(job["round"])
         agent.apply_curriculum(**job["curriculum"])
         bot: Any = agent
+        if job.get("handover"):
+            teacher, minute = job["handover"]
+            bot = handover(agent, teacher, minute, random.randrange(2**31))
         foe = make_opponent(job["matchup"], network, job["snapshots"],
                             dict(teachers=agent.teachers, d_core=agent.d_core,
                                  free_style_fraction=agent.free_style_fraction))
@@ -271,7 +288,8 @@ def play(job: dict[str, Any], agent: RemotePlayer | None, network: Connection) -
             agent._pending_update = False
             agent.pop_stats()
             return None, {}
-        return result.name, {"metrics": agent.get_performance_metrics(), "stats": agent.pop_stats()}
+        return result.name, {"metrics": bot.get_performance_metrics(), "stats": agent.pop_stats(),
+                             "model_steps": agent._steps}
     return result.name if result else None, {
         "length": round(getattr(bot, "time", 0.0) / 60, 1) if result else 0.0, "minutes": getattr(bot, "minutes", {}),
         "first": getattr(bot, "first", {}), "orders": dict(getattr(bot, "_orders", {}))}

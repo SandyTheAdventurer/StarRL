@@ -318,7 +318,12 @@ class Player(Scaffold):
         assert self.grid is not None
         observation, context = await observe(self, self.grid, self._index_map)
         self.context = context
-        reward = self.shaping_scale * self._compute_step_reward()
+        await self.play_step(self, observation, context, self._compute_step_reward())
+
+    async def play_step(self, bot: Scaffold, observation: Observation, context: StepContext, reward: float) -> None:
+        """Play a step of bot's game: this player's own, or a teacher's that handed over to it.
+        reward is the shaped reward since the last step."""
+        reward *= self.shaping_scale
         if self._last_step:
             self._reward_sum += reward
             if self.train_mode and len(self.rollout_buffer):
@@ -338,7 +343,7 @@ class Player(Scaffold):
             except (InvalidCommand, IndexError, ValueError):
                 self.stats["invalid"] += 1
                 continue
-            if await execute(self, self.grid, command):
+            if await execute(bot, context.grid, command):
                 self.stats["executed"] += 1
             else:
                 self.stats["not_executed"] += 1
@@ -362,16 +367,20 @@ class Player(Scaffold):
                 self._pending_update = True
 
     async def on_end(self, game_result: Result) -> None:
+        self.finish(self, game_result)
+
+    def finish(self, bot: Scaffold, game_result: Result) -> None:
+        """The end of bot's game."""
         final = {Result.Victory: WIN_REWARD, Result.Defeat: LOSS_REWARD}.get(game_result, TIE_REWARD)
         if self.train_mode and self._last_step and len(self.rollout_buffer):
             self.rollout_buffer.rewards[-1] += final
             self.rollout_buffer.dones[-1] = 1.0
-        metrics = self._prev_metrics or {}
+        metrics = bot._prev_metrics or {}
         steps = max(1, self._steps)
         commands = self.stats["commands"]
         self._episode_stats = {
             "env/final_reward": float(final),
-            "env/final_potential": self.final_potential(),
+            "env/final_potential": bot.final_potential(),
             "env/trade_balance": metrics.get("value_killed", 0.0) - metrics.get("value_lost", 0.0),
             "env/friendly_fire": metrics.get("friendly_fire", 0.0),
             "env/episode_avg_reward": (self._reward_sum + final) / steps,
@@ -382,6 +391,6 @@ class Player(Scaffold):
             "env/invalid_rate": self.stats["invalid"] / max(1, commands),
             "env/not_executed_rate": self.stats["not_executed"] / max(1, commands),
         }
-        logger.info(f"{self.name} game over: {game_result.name} at {self.time / 60:.1f} min, "
+        logger.info(f"{self.name} game over: {game_result.name} at {bot.time / 60:.1f} min, "
                     f"style {self.style_index}, {dict(self.stats)}, "
                     f"friendly fire {metrics.get('friendly_fire', 0.0):.0f}, orders {dict(self._orders.most_common(12))}")

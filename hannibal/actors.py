@@ -48,6 +48,7 @@ class RemoteAgent:
         self.curriculum: dict[str, Any] = {}
         self._metrics: Any = None
         self._episode_stats: dict[str, float] = {}
+        self.model_steps = 0            # of the last game, by the model and not a teacher
         self._result: asyncio.Future[str | None] | None = None
         self.dead = False
         line.send(("agent", dict(net="learner", teachers=learner.teachers, d_core=learner.d_core,
@@ -80,6 +81,7 @@ class RemoteAgent:
         if message[0] == "result":
             _, name, report = message
             self._metrics, self._episode_stats = report.get("metrics"), report.get("stats", {})
+            self.model_steps = report.get("model_steps", 0)
             if self._result is not None and not self._result.done():
                 self._result.set_result(name)
             return
@@ -91,14 +93,16 @@ class RemoteAgent:
         if self._result is not None and not self._result.done():
             self._result.set_exception(error)
 
-    async def play(self, matchup, map_name: str, time_limit: float) -> float | None:
-        """Hannibal's score: 1 win, 0.5 tie or timeout, 0 loss; None if the game crashed."""
+    async def play(self, matchup, map_name: str, time_limit: float,
+                   handover: tuple[str, float] | None = None) -> float | None:
+        """Hannibal's score: 1 win, 0.5 tie or timeout, 0 loss; None if the game crashed.
+        handover: a teacher that plays until that minute."""
         if self.dead:
             raise RuntimeError("A game's process died")
         self._result = asyncio.get_running_loop().create_future()
         self.line.send(("game", {"kind": "train", "round": self.round, "curriculum": self.curriculum,
                                  "matchup": matchup, "map": map_name, "time_limit": time_limit,
-                                 "snapshots": self.snapshots}))
+                                 "snapshots": self.snapshots, "handover": handover}))
         tidy = asyncio.create_task(_tidy_later())
         try:
             name = await self._result
