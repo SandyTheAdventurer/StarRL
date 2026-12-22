@@ -56,6 +56,8 @@ actor_processes = true    # each game in a process of its own, and one more that
                           # nearly all of it SC2, the trainer and the network 3 GB together.
                           # rollout_size then counts all games together
 parallel_games = 6  # games played at a time, all training one network
+max_bot_games = 1   # of those, at most this many against a teacher, a snapshot or another bot: they
+                    # take a second SC2 (1.1 GB). Beyond it a slot gets one of the stage's built-in AIs
 
 [ppo]
 # CommandAgent's arguments of the same names (hannibal/rl5.py).

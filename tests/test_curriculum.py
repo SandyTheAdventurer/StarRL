@@ -305,3 +305,32 @@ def test_state_finds_the_stage_by_name_after_edits():
     edited = make(stage("warmup"), stage(), stage("s2"), FINAL)   # a stage inserted in front
     edited.load_state_dict(state)
     assert edited.stage.name == "s2"
+
+
+def test_only_so_many_games_against_bots_at_a_time():
+    import tomllib
+    from types import SimpleNamespace
+
+    import train
+
+    config = tomllib.loads(TRAIN_TOML.read_text())
+    curriculum = Curriculum.from_config(config, scripted_bots=SCRIPTED_BOTS, teachers=train.TEACHERS,
+                                        action_names=train.ACTION_NAMES)
+    curriculum.add_snapshot("hannibal_v1.pt") if hasattr(curriculum, "add_snapshot") else None
+    trainer = train.Trainer.__new__(train.Trainer)
+    trainer.curriculum, trainer.rng, trainer.handovers = curriculum, random.Random(0), None
+    trainer.playing, trainer.max_bot_games = {}, 1
+    trainer.round_num, trainer.elo_ratings, trainer.hannibal_name = 0, {}, "hannibal"
+    trainer.stage_maps = {s.name: ["Simple64"] for s in curriculum.stages}
+    agent = SimpleNamespace(set_round_number=lambda n: None, apply_curriculum=lambda **k: None)
+    slots = [SimpleNamespace(index=i, agent=agent) for i in range(7)]
+    pick = random.Random(1)
+    for name in ("hard", "league"):
+        curriculum.stage_index = [s.name for s in curriculum.stages].index(name)
+        trainer.playing.clear()
+        most, bots = 0, 0
+        for _ in range(2000):
+            game = trainer.start_game(pick.choice(slots))
+            bots += game.matchup.spec.kind != "builtin"
+            most = max(most, sum(m.spec.kind != "builtin" for m in trainer.playing.values()))
+        assert most == 1 and bots > 100

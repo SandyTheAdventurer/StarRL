@@ -225,8 +225,12 @@ class Curriculum:
 
     # ── Opponents ────────────────────────────────────────────────────────────
 
-    def sample(self, rng: random.Random) -> Matchup:
+    def sample(self, rng: random.Random, bots: bool = True) -> Matchup:
+        """bots=False picks among the stage's built-in AIs only, if it has any: any other
+        opponent is a bot with a StarCraft II of its own."""
         specs = [s for s in self.stage.opponents if s.kind != "self" or self.snapshots]
+        if not bots:
+            specs = [s for s in specs if s.kind == "builtin"] or specs
         if not specs:
             raise RuntimeError(
                 f"Stage {self.stage.name!r} only has self-play opponents, but there are no snapshots yet"

@@ -561,6 +561,9 @@ class Trainer:
         self.parallel_games = int(training.get("parallel_games", 1))
         if self.parallel_games < 1:
             raise ValueError(f"{TRAIN_CONFIG_PATH.name}, [training]: parallel_games must be at least 1")
+        # Games against another bot run at most this many at a time: they take a second SC2.
+        self.max_bot_games = int(training.get("max_bot_games", self.parallel_games))
+        self.playing: dict[int, Matchup] = {}           # each slot's latest opponent
         self.curriculum = Curriculum.from_config(
             config, scripted_bots=SCRIPTED_BOTS, action_names=ACTION_NAMES, teachers=TEACHERS
         )
@@ -724,7 +727,9 @@ class Trainer:
             locked_actions=stage.locked_actions,
             gamma=stage.gamma,
         )
-        matchup = self.curriculum.sample(self.rng)
+        bot_games = sum(m.spec.kind != "builtin" for i, m in self.playing.items() if i != slot.index)
+        matchup = self.curriculum.sample(self.rng, bots=bot_games < self.max_bot_games)
+        self.playing[slot.index] = matchup
         map_name = self.rng.choice(self.stage_maps[stage.name])
         game = Game(
             matchup=matchup,
