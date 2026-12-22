@@ -86,13 +86,17 @@ class TestAllActionsBot(Scaffold):
         front = start.towards(self.game_info.map_center, 12)
         enemy = front.towards(self.game_info.map_center, 2)
         if iteration == SPAWN_AT:
+            # One building on each of the nearest expansions, where even a Hive fits. Beside
+            # the main, the Hive and the cavern had no room at one of the map's two starts.
+            spots = sorted((p for p in self.expansion_locations_list if p.distance_to(start) > 5), key=start.distance_to)
+            print(f"start {start}")
             await client.debug_all_resources()
             await client.debug_fast_build()
             await client.debug_god()   # the casters must live until they cast
             await client.debug_create_unit([
-                *[[t, 1, start.towards(self.game_info.map_center, -8).offset((6 * (i % 4) - 6, 6 * (i // 4))), 1] for i, t in enumerate(
+                *[[building, 1, spot, 1] for building, spot in zip(
                     (UnitTypeId.SPIRE, UnitTypeId.GREATERSPIRE, UnitTypeId.HYDRALISKDEN, UnitTypeId.ULTRALISKCAVERN,
-                     UnitTypeId.INFESTATIONPIT, UnitTypeId.ROACHWARREN, UnitTypeId.HIVE))],
+                     UnitTypeId.INFESTATIONPIT, UnitTypeId.ROACHWARREN, UnitTypeId.HIVE), spots)],
                 [UnitTypeId.OVERLORD, 15, start, 1],
                 [UnitTypeId.ROACH, 2, start, 1],
                 [UnitTypeId.CORRUPTOR, 2, start, 1],

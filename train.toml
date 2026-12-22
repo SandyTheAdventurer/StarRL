@@ -43,13 +43,13 @@
 
 [model]
 arch = 5
-run = "speedling2"
+run = "speedling3"
 init_from = "checkpoints/arch5/run4/speedling_specialist/imitation_latest.pt"   # the imitation weights; also the
                                                            # frozen reference of the KL term
 
 [training]
 rounds = 3000       # games in total, counted across restarts
-save_every = 10     # save a snapshot every N games; snapshots are the self-play opponents
+save_every = 20     # save a snapshot every N games; snapshots are the self-play opponents
 parallel_games = 2  # games played at a time, all training one network (an SC2 process
                     # takes about 1.5 GB)
 
@@ -63,8 +63,8 @@ clip_range = 0.2
 max_grad_norm = 1.0
 ppo_epochs = 2
 vf_coef = 0.5
-rollout_size = 1024         # steps a game collects before an update (about 3 game minutes)
-minibatch_size = 64        # steps per gradient step, as seq_len-step sequences
+rollout_size = 8192         # steps a game slot collects before an update (about 24 game minutes)
+minibatch_size = 512        # steps per gradient step, as seq_len-step sequences. 64 gave noise
 seq_len = 32
 kl_coef_start = 0.1         # weight of KL(policy || imitation policy), decaying
 kl_coef_end = 0.0          # linearly to this over kl_decay_updates updates
@@ -85,7 +85,7 @@ memory = 20         # p follows roughly the last `memory` games against that sna
 # Metrics go to an alag run in <root>/<group>/<experiment>/, one step per round; run
 # `alag` to open the viewer.
 group = "hannibal"
-experiment = "arch5_speedling2"
+experiment = "arch5_speedling3"
 root = "logs"
 system_metrics = true
 stall_after_minutes = 45

@@ -31,6 +31,18 @@ and the PPO update. Every claim below was measured in a game or on recorded stud
    best: up to a 35 times wrong probability with unchanged weights. The largest error is now about
    1.2 times.
 
+## Crash found in the first hour of the run
+
+The KL stop of fix 3 ended games. The two games share one network, so one game's update can move
+the policy past the limit while the other is still being played. That other game's update is then
+skipped, which is right, but the log line after it read a value loss that was never set
+(`KeyError: 'ppo/value_loss'`). It happened in 3 of the first 84 full updates (81, 97 and 103). Each
+ended a game against Medium or MediumHard, uncounted, so the results up to round 33 look slightly
+better than they should. Three failures in a row would have ended the whole run.
+
+A skipped update is now logged with how far the policy had moved, and the game goes on. The
+statistic `ppo/kl_at_start` tracks that distance for every update.
+
 ## Checked and left alone
 
 - PPO's direction: rewarding drone orders raised their probability from 0.078 to 0.153 in one
@@ -42,8 +54,8 @@ and the PPO update. Every claim below was measured in a game or on recorded stud
 ## Guard
 
 `tools/rl_guard.py` (service `starrl-rl-guard`, log `logs/rl_guard.log`) pauses the run when mean
-kl_ref passes 0.25 over 10 updates, orders pass 1.5 a step or baneling orders 10 a minute over 6
-games, or 12 games pass without a win.
+kl_ref over 10 updates passes 0.6 (0.25 if it is also losing), orders pass 1.5 a step or baneling orders 10 a minute over 6
+games, or 12 games against VeryEasy, Easy and Medium pass without a win.
 
 Runs: `arch5_speedling1` is the trial on the old reward (do not resume it), `arch5_speedling2` the
 corrected one. In-game check: `PYTHONPATH=$PWD SC2PATH=$PWD/StarCraftII python3 tests/reward_check.py`.

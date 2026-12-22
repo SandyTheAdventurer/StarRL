@@ -67,6 +67,10 @@ TIE_REWARD = -8.0
 # many times target_kl. One minibatch's estimate is noisy, so it gets some room.
 KL_STOP = 1.5
 
+# Sequences run through the network at once. A minibatch's gradients add up over groups of
+# this many, so its size is limited by time and not by GPU memory.
+MICRO_CHUNKS = 4
+
 # PPO statistics that are totals or settings: a round reports their latest value.
 LATEST_VALUE_STATS = frozenset({"ppo/updates_total", "ppo/learning_rate", "ppo/kl_coef"})
 
@@ -516,53 +520,68 @@ class CommandAgent(Student):
             grad_norms: list[float] = []
             value_preds = values.astype(np.float32)     # for the steps an early stop leaves out
             epochs_run, stopped = 0, False
+            kl_at_start: float | None = None            # how far other slots' updates moved the policy
             rng = np.random.default_rng(self._shared.ppo_updates_total)
             for epoch in range(self.ppo_epochs):
                 order = rng.permutation(len(chunks))
                 for g in range(0, len(order), n):
-                    group = [chunks[i] for i in order[g:g + n]]
-                    idx = steps_of(group)
-                    adv = torch.from_numpy(adv_norm[idx]).to(dev).float()
-                    ret = torch.from_numpy(returns[idx]).to(dev).float()
-                    with autocast():
-                        enc, ev = self._evaluate(group, with_policy=not warmup, with_ref=not warmup)
-                        if warmup:
-                            value = self.net.value_head(enc.core.detach()).squeeze(-1).float()
-                        else:
-                            value = enc.value.float()
-                        value_loss = F.smooth_l1_loss(value, ret)
-                        loss = self.vf_coef * value_loss
-                        if ev is not None:
-                            old = torch.from_numpy(old_logp[idx]).to(dev)
-                            log_ratio = (ev.log_prob - old).clamp(-20, 20)
-                            ratio = log_ratio.exp()
-                            surrogate = torch.min(ratio * adv, ratio.clamp(1 - self.clip_range, 1 + self.clip_range) * adv)
-                            policy_loss = -surrogate.mean()
-                            entropy = ev.entropy.mean()
-                            kl_ref = ev.kl.mean()
-                            loss = loss + policy_loss - self.ent_coef * entropy + kl_coef * kl_ref
-                            with torch.no_grad():
-                                approx_kl = float(((ratio - 1) - log_ratio).mean())
-                                if self.target_kl is not None and approx_kl > KL_STOP * self.target_kl:
-                                    # Too far from the policy that played: drop this step and
-                                    # the rest of the update. Checking only after an epoch
-                                    # lets its 16 steps run to several times the target.
-                                    stopped = True
-                                    break
-                                sums["policy_loss"] += float(policy_loss)
-                                sums["entropy"] += float(entropy)
-                                sums["kl_ref"] += float(kl_ref)
-                                sums["approx_kl"] += approx_kl
-                                sums["clip_frac"] += float(((ratio - 1).abs() > self.clip_range).float().mean())
-                                for part, total in ev.kl_parts.items():
-                                    sums[f"kl_ref_{part}"] += float(total) / len(idx)
+                    minibatch = [chunks[i] for i in order[g:g + n]]
+                    size = sum(e - b for b, e in minibatch)
+                    part: defaultdict[str, float] = defaultdict(float)     # this minibatch's means
+                    preds: list[tuple[np.ndarray, np.ndarray]] = []
                     self.optimizer.zero_grad(set_to_none=True)
-                    loss.backward()
+                    # A big minibatch doesn't fit in 4 GB: add up the gradients of small groups.
+                    for m in range(0, len(minibatch), MICRO_CHUNKS):
+                        group = minibatch[m:m + MICRO_CHUNKS]
+                        idx = steps_of(group)
+                        share = len(idx) / size
+                        adv = torch.from_numpy(adv_norm[idx]).to(dev).float()
+                        ret = torch.from_numpy(returns[idx]).to(dev).float()
+                        with autocast():
+                            enc, ev = self._evaluate(group, with_policy=not warmup, with_ref=not warmup)
+                            if warmup:
+                                value = self.net.value_head(enc.core.detach()).squeeze(-1).float()
+                            else:
+                                value = enc.value.float()
+                            value_loss = F.smooth_l1_loss(value, ret)
+                            loss = self.vf_coef * value_loss
+                            if ev is not None:
+                                old = torch.from_numpy(old_logp[idx]).to(dev)
+                                log_ratio = (ev.log_prob - old).clamp(-20, 20)
+                                ratio = log_ratio.exp()
+                                surrogate = torch.min(ratio * adv, ratio.clamp(1 - self.clip_range, 1 + self.clip_range) * adv)
+                                policy_loss = -surrogate.mean()
+                                entropy = ev.entropy.mean()
+                                kl_ref = ev.kl.mean()
+                                loss = loss + policy_loss - self.ent_coef * entropy + kl_coef * kl_ref
+                                with torch.no_grad():
+                                    part["approx_kl"] += share * float(((ratio - 1) - log_ratio).mean())
+                                    part["policy_loss"] += share * float(policy_loss)
+                                    part["entropy"] += share * float(entropy)
+                                    part["kl_ref"] += share * float(kl_ref)
+                                    part["clip_frac"] += share * float(((ratio - 1).abs() > self.clip_range).float().mean())
+                                    for name, total in ev.kl_parts.items():
+                                        part[f"kl_ref_{name}"] += float(total) / size
+                        (loss * share).backward()
+                        part["value_loss"] += share * value_loss.item()
+                        part["total_loss"] += share * loss.item()
+                        preds.append((idx, value.detach().float().cpu().numpy()))
+                    if not warmup:
+                        if kl_at_start is None:
+                            kl_at_start = part["approx_kl"]
+                        if self.target_kl is not None and part["approx_kl"] > KL_STOP * self.target_kl:
+                            # Too far from the policy that played: drop this step and the
+                            # rest of the update. Checking only after an epoch lets its
+                            # steps run to several times the target.
+                            stopped = True
+                            self.optimizer.zero_grad(set_to_none=True)
+                            break
                     grad_norms.append(float(torch.nn.utils.clip_grad_norm_(self.net.parameters(), self.max_grad_norm, error_if_nonfinite=True)))
                     self.optimizer.step()
-                    sums["value_loss"] += value_loss.item()
-                    sums["total_loss"] += loss.item()
-                    value_preds[idx] = value.detach().float().cpu().numpy()
+                    for key, mean in part.items():
+                        sums[key] += mean
+                    for idx, predicted in preds:
+                        value_preds[idx] = predicted
                     count += 1
                 if stopped:
                     break
@@ -592,8 +611,15 @@ class CommandAgent(Student):
         })
         if finite:
             stats["ppo/grad_norm"] = float(np.mean(finite))
+        if kl_at_start is not None:
+            stats["ppo/kl_at_start"] = kl_at_start
         self._update_stats.append(stats)
         buf.reset()
+        if not count:
+            # The first minibatch was already past the limit, so there are no losses to report.
+            logger.info(f"{self.name}: PPO update {self._shared.ppo_updates_total} skipped on {T} steps: "
+                        f"other games' updates had moved the policy KL {kl_at_start:.3f} from the one that played")
+            return stats
         logger.info(f"{self.name}: PPO update {self._shared.ppo_updates_total} on {T} steps"
                     f"{' (critic warm-up)' if warmup else ''}: value {stats['ppo/value_loss']:.3f}, "
                     f"explained var {stats['ppo/explained_var']:.2f}"

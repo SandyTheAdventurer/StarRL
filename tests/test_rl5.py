@@ -12,7 +12,7 @@ from hannibal.actions import ABILITY_INDEX, N_ABILITIES, EncodedCommand, pack_co
 from hannibal.command_net import CommandNet, NetConfig, policy_eval, sample_step
 from hannibal.curriculum import Curriculum
 from hannibal.observation import N_OWN_TOKENS, N_SCALARS, N_SPATIAL_CHANNELS, N_TOKEN_FEATURES, N_TOKENS
-from hannibal.rl5 import CommandAgent, gae, sequence_chunks
+from hannibal.rl5 import KL_STOP, CommandAgent, gae, sequence_chunks
 
 SMALL = NetConfig(d_token=32, n_layers=1, n_heads=2, d_vector=32, d_scalar=16, d_core=32, d_context=32, d_map=8)
 
@@ -183,6 +183,59 @@ def test_ppo_update_warmup_then_policy(tmp_path):
     fresh = CommandAgent(init_from=path, device="cpu")
     fresh.load_checkpoint(snapshot)
     assert fresh._shared.ppo_updates_total == 2
+
+
+def test_update_is_skipped_when_another_game_moved_the_policy(tmp_path):
+    """Games share the network, so one game's update can move the policy past the KL limit
+    while another is still being played. That one's update is skipped; it used to raise
+    KeyError and end the game."""
+    torch.manual_seed(2)
+    path = tmp_path / "imitation.pt"
+    torch.save({"net": CommandNet(SMALL).state_dict(), "net_cfg": SMALL.__dict__,
+                "teachers": ["macro_hlb", "roach_timing"]}, path)
+    settings = dict(init_from=path, device="cpu", rollout_size=24, minibatch_size=16, seq_len=8,
+                    critic_warmup_updates=0, ppo_epochs=2, lr=1e-2, precision="fp32")
+    first = CommandAgent(**settings, target_kl=None)
+    second = CommandAgent(**settings, target_kl=0.02)
+    second.share_learner(first)
+
+    fill(second, 24, seed=1)                        # played before the first game's update
+    fill(first, 24, seed=0)
+    moved = first.ppo_update(bootstrap=0.0)
+    assert moved["ppo/gradient_steps"] > 0
+    assert abs(moved["ppo/kl_at_start"]) < 1e-3     # played with the weights it starts from
+    before = [p.clone() for p in second.net.parameters()]
+    skipped = second.ppo_update(bootstrap=0.0)      # learned from after it
+    assert skipped["ppo/gradient_steps"] == 0 and skipped["ppo/kl_stopped"] == 1
+    assert skipped["ppo/kl_at_start"] > KL_STOP * 0.02
+    assert "ppo/value_loss" not in skipped          # nothing measured, so nothing logged as 0
+    assert all(torch.equal(a, b) for a, b in zip(before, second.net.parameters()))
+    assert len(second.rollout_buffer) == 0 and not second.net.training
+    assert first._shared.ppo_updates_total == 2
+    assert second.pop_stats()["ppo/gradient_steps"] == 0
+
+    fill(second, 24, seed=3)                        # played with the moved policy
+    assert second.ppo_update(bootstrap=0.0)["ppo/gradient_steps"] > 0
+
+
+def test_minibatch_split_into_groups_gives_the_same_update(tmp_path, monkeypatch):
+    torch.manual_seed(2)
+    path = tmp_path / "imitation.pt"
+    torch.save({"net": CommandNet(SMALL).state_dict(), "net_cfg": SMALL.__dict__, "teachers": ["macro_hlb"]}, path)
+    results = []
+    for groups in (100, 1):                         # the whole minibatch at once, or a sequence at a time
+        monkeypatch.setattr("hannibal.rl5.MICRO_CHUNKS", groups)
+        agent = CommandAgent(init_from=path, device="cpu", rollout_size=28, minibatch_size=24, seq_len=8,
+                             critic_warmup_updates=0, ppo_epochs=2, lr=1e-3, target_kl=None, precision="fp32")
+        fill(agent, 28, seed=1)                     # sequences of unequal length
+        start = torch.cat([p.detach().flatten().clone() for p in agent.net.parameters()])
+        results.append((agent.ppo_update(bootstrap=0.5), torch.cat([p.detach().flatten() for p in agent.net.parameters()]) - start))
+    (whole, a), (split, b) = results
+    assert whole["ppo/gradient_steps"] == split["ppo/gradient_steps"] == 4
+    for key in whole:
+        assert split[key] == pytest.approx(whole[key], rel=1e-2, abs=1e-4), key
+    # Adam makes full steps out of rounding where a gradient is almost 0, so compare the whole.
+    assert float((a - b).norm() / a.norm()) < 0.03
 
 
 def test_free_style_fraction(tmp_path):
